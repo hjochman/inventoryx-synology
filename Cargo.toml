@@ -1,9 +1,13 @@
 [package]
-name = "inventoryx"
+name = "inventoryx-synology"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Disk usage treemap for Unraid, a port of Disk Inventory X"
+description = "Disk usage treemap for Synology NAS (container), based on InventoryX by DanITman, a port of Disk Inventory X"
+
+[[bin]]
+name = "inventoryx"
+path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
