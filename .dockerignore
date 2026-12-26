@@ -1,0 +1,5 @@
+target/
+.git/
+.bob/
+.DS_Store
+dist/

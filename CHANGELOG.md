@@ -11,6 +11,7 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 - `agent.md`: Hinweise für KI-Agenten und Mitwirkende (Aufbau, Befehle, Regeln, Besonderheiten zu Hardlinks und HFS+).
 - Plan: Abschnitte zu HFS+ auf dem Backup-Laufwerk und zur Repository-Strategie (vom Fork lösen, umbenennen, Herkunft ausweisen).
 - `CHANGELOG.md`: dieses Dokument.
+- `Dockerfile` (Multi-Stage auf Red Hat UBI 9: Builder `ubi9/ubi` mit `rust-toolset` führt `cargo test` aus und baut das Release-Binary, Endimage `ubi9/ubi-micro` ohne Paketmanager und Shell, mit `/licenses/LICENSE`), `.dockerignore` und `docker-compose.yml` für den Container Manager (Host-Dateisystem lesend unter `/host`, `/data` für Scans, `read_only`, nur `DAC_READ_SEARCH`). Der Server lauscht noch auf `127.0.0.1`, von außen erreichbar wird er erst mit der Anmeldung in Phase 2.
 
 ### Geändert
 - `README.md` komplett neu geschrieben: Herkunft, Ziele, Status und Entwicklungs-Hinweise. Das Ausgangsprojekt ist verlinkt.

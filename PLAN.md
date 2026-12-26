@@ -147,13 +147,15 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 ## Container und Build im Container Manager
 
 - `Dockerfile` (Multi-Stage):
-  1. `rust:alpine` baut `x86_64-unknown-linux-musl` und führt `cargo test` aus. Schlägt ein Test fehl, schlägt der Build fehl.
-  2. Das Endimage basiert auf `scratch` oder `distroless/static` und enthält nur das Binary.
+  1. Builder `registry.access.redhat.com/ubi9/ubi` mit `rust-toolset` aus den UBI-Repos (Rust 1.97, kein Red-Hat-Abo nötig; unsere Abhängigkeiten verlangen höchstens 1.71). Führt `cargo test` aus. Schlägt ein Test fehl, schlägt der Build fehl. Prüft per `ldd`, dass das Binary nur erwartete Bibliotheken braucht.
+  2. Das Endimage ist `registry.access.redhat.com/ubi9/ubi-micro` (kein Paketmanager, keine Shell) mit Binary, `libgcc_s` und `/licenses/LICENSE`.
+  - UBI 9 statt 10, weil UBI 10 die CPU-Basis x86-64-v3 voraussetzt. Das Binary ist dynamisch gegen glibc gelinkt, nicht mehr statisch (musl).
+  - Alternative: *Red Hat Hardened Images* (distroless, seit Mai 2026 verfügbar) sind nicht UBI-basiert. Sie kämen nur in Frage, wenn UBI-Micro nicht genügt.
 - `docker-compose.yml` für ein Container-Manager-Projekt:
   - `build: context: .`, `restart: unless-stopped`, Port `7878`.
   - Volumes: `/:/host:ro,rslave` und `/volume1/docker/inventoryx:/data`.
   - Umgebung: `IX_USER`, `IX_PASSWORD`, `IX_HOST_ROOT=/host`.
-  - `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`.
+  - `read_only: true`, `cap_drop: [ALL]` mit `cap_add: [DAC_READ_SEARCH]` (root ohne diese Capability kann fremde, restriktiv geschützte Dateien nicht lesen), `security_opt: [no-new-privileges:true]`. Für das Löschen (Phase 7) wären zusätzlich `DAC_OVERRIDE` und `FOWNER` nötig, und zwar nur in einer eigenen Compose-Datei.
 - Quellcode auf dem NAS: Der Fork liegt unter `/volume1/docker/inventoryx/src` (per `git clone` über SSH oder ZIP). Falls der Container Manager `build: context: <git-URL>` unterstützt, nehmen wir das.
 - Update: `git pull`, dann im Projekt „Neu erstellen“ (Build ohne Cache).
 - Betrieb: HTTPS über den DSM-Reverse-Proxy (Systemsteuerung → Anmeldeportal → Erweitert). Der Healthcheck prüft `/api/status`.
@@ -163,7 +165,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 | # | Inhalt | Prüfung |
 |---|---|---|
 | 0 | **erledigt:** Unraid-Ballast entfernt, Repo `inventoryx-synology`, `README.md`, `agent.md`, `CHANGELOG.md` | `cargo test`: 54 grün |
-| 1 | `Dockerfile` und Compose-Datei, Build im Container Manager | Image baut, Tests im Build grün |
+| 1 | **Dateien angelegt** (`Dockerfile`, `docker-compose.yml`, `.dockerignore`); Build im Container Manager steht aus | Image baut, Tests im Build grün |
 | 2 | Listener, Basic Auth, Host-/Origin-Check | Tests, Zugriff nur mit Login |
 | 3 | `Platform::Synology`: Volumes, USB/eSATA, Shared Folders, Pfad-Beschränkung, bekannte Laufwerke, Scans pro Ziel | Tests mit Fixture-`mountinfo`, dann echtes NAS |
 | 4 | **Hardlinks:** deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“ | Fixture-Tests, Vergleich mit `du` auf dem Backup-Laufwerk |

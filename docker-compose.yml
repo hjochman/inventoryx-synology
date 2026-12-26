@@ -1,0 +1,44 @@
+# InventoryX für Synology — Projekt für den Container Manager (DSM 7).
+# Einrichtung: Container Manager → Projekt → Erstellen, Pfad = Ordner mit dieser Datei
+# (z. B. /volume1/docker/inventoryx), vorhandene docker-compose.yml verwenden.
+# GPL-3.0-or-later.
+
+services:
+  inventoryx:
+    build: .
+    image: inventoryx-synology:local
+    container_name: inventoryx
+    restart: unless-stopped
+
+    # Stand Phase 1: Der Server lauscht noch nur auf 127.0.0.1 im Container, die
+    # Weboberfläche ist von außen also noch NICHT erreichbar. Das kommt mit Phase 2
+    # (Anmeldung); dann gilt `--listen 0.0.0.0:7878` und IX_USER/IX_PASSWORD.
+    ports:
+      - "7878:7878"
+
+    volumes:
+      # Das ganze Dateisystem der Synology, nur lesend. `rslave` zeigt später
+      # eingesteckte USB-/eSATA-Laufwerke ohne Neustart. Falls der Start mit einer
+      # Meldung zur Mount-Propagation scheitert, diese Zeile ersetzen durch einzelne
+      # Mounts, z. B.:
+      #   - /volume1:/host/volume1:ro
+      #   - /volumeUSB1/usbshare:/host/volumeUSB1/usbshare:ro
+      - type: bind
+        source: /
+        target: /host
+        read_only: true
+        bind:
+          propagation: rslave
+      # Gespeicherte Scans und Einstellungen.
+      - /volume1/docker/inventoryx/data:/data
+
+    # Gehärtet: Dateisystem des Containers nur lesend (geschrieben wird nur nach /data),
+    # keine Rechte außer dem Lesen fremder Dateien, keine Rechteausweitung.
+    # Läuft als root, damit alle Dateien lesbar sind. DAC_READ_SEARCH erlaubt nur Lesen.
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
