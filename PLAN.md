@@ -45,6 +45,20 @@ flowchart LR
 
 Der Scanner (`scan.rs`) behandelt Btrfs-Subvolumes über `/proc/self/mountinfo` bereits korrekt.
 
+## Gemessene Mount-Struktur der DS1522+
+
+Messdaten: `testdata/private/mountinfo-ds1522plus.txt` (**nur lokal, nicht im Git**, weil sie echte Share-Namen enthalten). Für die Tests in Phase 3 entsteht daraus eine bereinigte Fixture mit erfundenen Namen. Daraus folgt:
+
+- **Externe Laufwerke** heißen `/volumeSATA1/satashare1-1` und `/volumeSATA2/satashare2-1` (`<Platte>-<Partition>`), nicht `satashare`. Sie sind **Laufwerke in den Einschüben** (`/dev/sata4p1`, `/dev/sata5p1`), beide **HFS+**.
+- **Schreibschutz steckt in den Super-Block-Optionen** (letztes Feld der `mountinfo`-Zeile): `sata4p1` ist `ro`, `sata5p1` ist `rw`, obwohl beide Mount-Optionen `rw` zeigen. Die Erkennung muss beide Felder lesen (oder `statvfs`/`ST_RDONLY`).
+- **`/volume1`** ist Btrfs (`subvol=/@syno`). Die Shared Folders sind Unterverzeichnisse (Subvolumes) im selben Mount.
+- **Doppelte Sicht durch den Container Manager:** Unter `/volume1/@appdata/ContainerManager/all_shares/` hängt er jeden Share *und* jedes externe Laufwerk ein zweites Mal ein. Ein Scan von `/volume1` darf `@appdata/ContainerManager/all_shares` nicht betreten, sonst wird alles doppelt gezählt.
+- **Propagation:** Nur `/volume1/@docker` ist `shared:1`. `/`, `/volume1` und die externen Laufwerke sind `private`. `rslave` geht nirgends, neue Laufwerke brauchen einen Neustart des Projekts.
+- **Rollen der Laufwerke:** `satashare1-1` (read-only) ist das **Backup-Laufwerk mit den Hardlinks** (`rsync --link-dest`), also der Hauptfall für Phase 4 und wegen des Schreibschutzes ohnehin nicht löschbar. `satashare2-1` (schreibbar) enthält Hyper-Backup-Daten und wird voraussichtlich auf ein eigenes Backup-Skript umgestellt. Hyper-Backup-Ordner (`.hbk`) sind große, undurchsichtige Containerdateien und erscheinen in der Treemap als ein Block.
+- **USB:** `/volumeUSB1` existiert, aber ohne eingehängtes Laufwerk. Der Name eines künftigen USB-Mounts ist noch nicht gemessen.
+- **Docker-Falle:** Bei Docker vor 25 (Container Manager 24.x) gilt `:ro` bei einem Bind-Mount nur für den obersten Mount. Untermounts in `/volume1` (die `all_shares`) blieben schreibbar. Die Software schreibt dort nie, die Rechte sind auf `DAC_READ_SEARCH` begrenzt, und wir betreten `@appdata` nicht. Sicherheitshalber werden die externen Laufwerke einzeln eingehängt. **Bestätigt:** Der Container Manager nutzt Docker 24.0.2, die Einschränkung gilt also.
+- **Idee für Hot-Plug:** Ein Aufgabenplaner-Skript auf der NAS vergleicht alle paar Minuten `/proc/mounts` und startet den Container neu, wenn sich die externen Laufwerke ändern. Optional, nicht Teil der ersten Version.
+
 ## Automatische Erkennung der Laufwerke
 
 Der Container bekommt das Host-Root-Dateisystem lesend unter `/host` eingehängt, mit `rslave`. Später eingesteckte USB-Platten erscheinen dadurch ohne Neustart.
@@ -54,8 +68,8 @@ Die neue Plattform `Synology` (Erkennung über `IX_HOST_ROOT` oder `/host/etc/sy
 | Mount-Pfad (Host) | Anzeige | Gruppe |
 |---|---|---|
 | `/volume1`, `/volume2` … | „Volume 1“ | Volumes |
-| `/volumeUSB1/usbshare` … | „USB 1“ mit Gerät und Label | Externe Laufwerke |
-| `/volumeSATA1/satashare` … | „eSATA 1“ | Externe Laufwerke |
+| `/volumeUSB<n>/usbshare<d>-<p>` … | „USB n“ mit Gerät und Label | Externe Laufwerke |
+| `/volumeSATA<n>/satashare<d>-<p>` … | „SATA n“ mit Gerät und Label | Externe Laufwerke |
 | `/` (DSM-System) | „System (DSM)“ | System, standardmäßig ausgeblendet |
 
 - Pro Volume werden die obersten Shared Folders als eigene Ziele angeboten (Gruppe „Shared Folders“).
@@ -165,7 +179,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 | # | Inhalt | Prüfung |
 |---|---|---|
 | 0 | **erledigt:** Unraid-Ballast entfernt, Repo `inventoryx-synology`, `README.md`, `agent.md`, `CHANGELOG.md` | `cargo test`: 54 grün |
-| 1 | **Dateien angelegt** (`Dockerfile`, `docker-compose.yml`, `.dockerignore`); Build im Container Manager steht aus | Image baut, Tests im Build grün |
+| 1 | **Dateien angelegt**; erster Build auf der DS1522+: Tests (55) und Release-Build grün, `ldd`-Prüfung grün, Export des Endimages scheiterte (`failed to get layer`), ein `COPY` statt vier hat das behoben; Image gebaut, Start scheiterte an `rslave` (Fallback mit expliziten Mounts) | Image baut, Tests im Build grün |
 | 2 | Listener, Basic Auth, Host-/Origin-Check | Tests, Zugriff nur mit Login |
 | 3 | `Platform::Synology`: Volumes, USB/eSATA, Shared Folders, Pfad-Beschränkung, bekannte Laufwerke, Scans pro Ziel | Tests mit Fixture-`mountinfo`, dann echtes NAS |
 | 4 | **Hardlinks:** deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“ | Fixture-Tests, Vergleich mit `du` auf dem Backup-Laufwerk |
@@ -177,8 +191,8 @@ Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen si
 
 ## Risiken und Prüfpunkte auf dem NAS
 
-1. `rslave` auf dem Host-Root: geht das, oder braucht es den Fallback mit expliziten Mounts?
-2. Verhalten der Btrfs-Subvolumes im Container (Mount-Punkt-Zuordnung in `mountinfo`).
+1. ~~`rslave`~~ **geklärt:** DSM lehnt es ab, und weder `/volume1` noch die externen Laufwerke sind `shared`/`slave`. Es gelten explizite Mounts, neue Laufwerke brauchen einen Neustart des Projekts (siehe „Gemessene Mount-Struktur“).
+2. Verhalten der Btrfs-Subvolumes im Container (Mount-Punkt-Zuordnung in `mountinfo`) und der `all_shares`-Doppelmounts.
 3. **RAM und Scandauer** bei Millionen Dateien und Hardlinks. Der Index liegt im Speicher, die DS1522+ hat standardmäßig 8 GB. Die Messung kommt in Phase 4.
 4. Der Build von `build: context: <git-URL>` im Container Manager.
 5. HFS+ auf dem Backup-Laufwerk: Inode-/Link-Werte des Linux-Treibers, verstecktes Verzeichnis, Schreibschutz (siehe „HFS+ als Besonderheit“).

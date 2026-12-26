@@ -13,6 +13,11 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 - `CHANGELOG.md`: dieses Dokument.
 - `Dockerfile` (Multi-Stage auf Red Hat UBI 9: Builder `ubi9/ubi` mit `rust-toolset` führt `cargo test` aus und baut das Release-Binary, Endimage `ubi9/ubi-micro` ohne Paketmanager und Shell, mit `/licenses/LICENSE`), `.dockerignore` und `docker-compose.yml` für den Container Manager (Host-Dateisystem lesend unter `/host`, `/data` für Scans, `read_only`, nur `DAC_READ_SEARCH`). Der Server lauscht noch auf `127.0.0.1`, von außen erreichbar wird er erst mit der Anmeldung in Phase 2.
 
+### Behoben
+- `Dockerfile`: Das Endimage bekommt Binary, `libgcc_s`, `/data` und Lizenz mit einem einzigen `COPY` aus `/rootfs`. Beim ersten Build auf der Synology scheiterte der Export des Images (`failed to get layer`) nach mehreren aufeinanderfolgenden `COPY --from`-Schritten.
+
+- `docker-compose.yml`: Explizite Mounts statt `/:/host:ro,rslave`. DSM lehnt `rslave` auf dem Root-Dateisystem ab, auch `/volume1` und die externen Laufwerke sind `private`. Eingetragen sind `/volume1`, `/volumeSATA1/satashare1-1` und `/volumeSATA2/satashare2-1`.
+
 ### Geändert
 - `README.md` komplett neu geschrieben: Herkunft, Ziele, Status und Entwicklungs-Hinweise. Das Ausgangsprojekt ist verlinkt.
 - Repository vom Fork gelöst und in `inventoryx-synology` umbenannt. Das Ausgangsprojekt ist als Remote `upstream` eingetragen.

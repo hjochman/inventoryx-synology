@@ -17,18 +17,17 @@ services:
       - "7878:7878"
 
     volumes:
-      # Das ganze Dateisystem der Synology, nur lesend. `rslave` zeigt später
-      # eingesteckte USB-/eSATA-Laufwerke ohne Neustart. Falls der Start mit einer
-      # Meldung zur Mount-Propagation scheitert, diese Zeile ersetzen durch einzelne
-      # Mounts, z. B.:
-      #   - /volume1:/host/volume1:ro
-      #   - /volumeUSB1/usbshare:/host/volumeUSB1/usbshare:ro
-      - type: bind
-        source: /
-        target: /host
-        read_only: true
-        bind:
-          propagation: rslave
+      # Die Laufwerke der Synology, nur lesend. Das gesamte Root-Dateisystem mit `rslave`
+      # lehnt DSM ab ("path / is mounted on / but it is not a shared or slave mount"),
+      # auch /volume1 und die externen Laufwerke sind `private`. Deshalb einzeln einhängen.
+      # Eingetragen ist der Stand der eigenen NAS; die Namen stehen in `/proc/self/mountinfo`
+      # (`grep -E 'volume|usbshare|satashare' /proc/self/mountinfo`). Neu eingesteckte
+      # oder entfernte Laufwerke: Zeile anpassen und das Projekt neu starten.
+      # Externe Laufwerke einzeln einhängen, damit `:ro` sicher für genau diesen Mount gilt.
+      - /volume1:/host/volume1:ro
+      - /volumeSATA1/satashare1-1:/host/volumeSATA1/satashare1-1:ro
+      - /volumeSATA2/satashare2-1:/host/volumeSATA2/satashare2-1:ro
+      # - /volumeUSB1/usbshare1-1:/host/volumeUSB1/usbshare1-1:ro
       # Gespeicherte Scans und Einstellungen.
       - /volume1/docker/inventoryx/data:/data
 

@@ -3,3 +3,6 @@ target/
 .DS_Store
 dist/
 docs/superpowers/
+
+# Private Messdaten von der eigenen NAS (Share-Namen, Pfade): nie einchecken.
+testdata/private/

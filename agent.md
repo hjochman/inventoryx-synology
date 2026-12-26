@@ -62,6 +62,7 @@ Abhängigkeiten sind absichtlich knapp: `libc`, `memchr`, `serde_json`. Neue Cra
 - **Der Server prüft selbst.** Regeln gelten serverseitig, nicht nur in der Oberfläche.
 - Nicht-Loopback-Betrieb nur mit Anmeldung (Basic Auth). Pfad-Scans bleiben auf die erkannten Wurzeln beschränkt.
 - Zugangsdaten gehören nicht ins Repository, nur in Umgebungsvariablen oder Secret-Dateien.
+- **Keine privaten Daten im Git:** Share-Namen, Pfade, Hostnamen und Benutzernamen der echten NAS bleiben draußen. Rohe Messdaten liegen in `testdata/private/` (ignoriert). Test-Fixtures im Repo verwenden erfundene Namen.
 
 ## Fachliche Besonderheiten
 
@@ -83,7 +84,7 @@ Das externe SATA-Backup-Laufwerk nutzt **`rsync --link-dest`** auf **HFS+**. Har
 ### Synology
 
 - Shared Folders sind Btrfs-Subvolumes mit eigener `st_dev`. Der Scanner betritt sie über `/proc/self/mountinfo`.
-- Externe Laufwerke liegen unter `/volumeUSB<n>/usbshare` und `/volumeSATA<n>/satashare`.
+- Externe Laufwerke liegen unter `/volumeUSB<n>/usbshare<d>-<p>` und `/volumeSATA<n>/satashare<d>-<p>`. Das Backup mit den Hardlinks ist ein HFS+-Laufwerk (read-only eingehängt). Docker ist 24.0.2: `:ro` gilt bei Bind-Mounts nur für den obersten Mount, Laufwerke deshalb einzeln einhängen.
 - Standardmäßig ausgeblendet: `@eaDir`, `#snapshot`, `@sharesnap`. `#recycle` wird gezählt.
 
 ## Offene Punkte

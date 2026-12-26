@@ -30,7 +30,13 @@ RUN cargo build --release --locked
 # Das Binary darf nur Bibliotheken brauchen, die ubi-micro (oder diese Datei unten) liefert.
 RUN ! ldd target/release/inventoryx | awk '{print $1}' \
     | grep -vE '^(linux-vdso\.so\.1|libgcc_s\.so\.1|libc\.so\.6|libm\.so\.6|/lib64/ld-linux-x86-64\.so\.2)$'
-RUN mkdir /data
+
+# Alles für das Endimage in einem Verzeichnis sammeln, damit dort ein einziges COPY genügt.
+# libgcc_s wird für das Rust-Binary gebraucht; gleicher Stand wie die Toolchain dieser Stufe.
+COPY LICENSE /rootfs/licenses/LICENSE
+RUN mkdir -p /rootfs/usr/lib64 /rootfs/usr/local/bin /rootfs/data \
+ && cp /usr/lib64/libgcc_s.so.1 /rootfs/usr/lib64/ \
+ && cp target/release/inventoryx /rootfs/usr/local/bin/
 
 FROM registry.access.redhat.com/ubi9/ubi-micro
 LABEL name="inventoryx-synology" \
@@ -40,11 +46,7 @@ LABEL name="inventoryx-synology" \
       url="https://github.com/hjochman/inventoryx-synology" \
       io.k8s.display-name="InventoryX Synology" \
       license="GPL-3.0-or-later"
-# libgcc_s wird für das Rust-Binary gebraucht; gleicher Stand wie die Toolchain der Stufe 1.
-COPY --from=build /usr/lib64/libgcc_s.so.1 /usr/lib64/libgcc_s.so.1
-COPY --from=build /src/target/release/inventoryx /usr/local/bin/inventoryx
-COPY --from=build /data /data
-COPY LICENSE /licenses/LICENSE
+COPY --from=build /rootfs/ /
 # root, damit alle Dateien lesbar sind; die Rechte beschränkt compose (cap_drop ALL).
 USER 0
 VOLUME /data
