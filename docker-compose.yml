@@ -14,7 +14,9 @@ services:
     init: true
 
     # Der Server lauscht im Container auf allen Adressen und verlangt eine Anmeldung.
-    # Ohne IX_USER und IX_PASSWORD startet er nicht. Beide stehen in der Datei `.env`
+    # Ohne IX_USER und IX_PASSWORD startet er nicht, außer in der `.env` steht IX_AUTH=off
+    # (Anmeldung abgeschaltet, nur solange alle Laufwerke schreibgeschützt eingehängt sind;
+    # mit IX_DELETE_ROOTS startet er dann nie). Die Werte stehen in der Datei `.env`
     # neben dieser Datei (nicht im Repository), Beispiel:
     #   IX_USER=benutzername
     #   IX_PASSWORD=ein-langes-passwort
@@ -25,8 +27,10 @@ services:
     # HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy).
     command: ["serve", "--listen", "0.0.0.0:7878", "--index-dir", "/data"]
     environment:
-      IX_USER: ${IX_USER:?IX_USER fehlt in der .env}
-      IX_PASSWORD: ${IX_PASSWORD:?IX_PASSWORD fehlt in der .env}
+      # Fehlen Benutzer und Passwort (und ist IX_AUTH nicht off), meldet der Server das beim Start.
+      IX_AUTH: ${IX_AUTH:-on}
+      IX_USER: ${IX_USER:-}
+      IX_PASSWORD: ${IX_PASSWORD:-}
       IX_ALLOWED_HOSTS: ${IX_ALLOWED_HOSTS:-}
       # Hier hängen die Volumes und Laufwerke der NAS (siehe volumes). Schaltet die Synology-Erkennung ein.
       IX_HOST_ROOT: /host

@@ -97,6 +97,8 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
 pub struct Access {
     pub auth: Option<Auth>,
     pub hosts: Option<Vec<String>>,
+    /// The login was switched off on purpose (IX_AUTH=off): any address may be listened on.
+    pub auth_off: bool,
 }
 
 enum HostCheck { Off, Local, List(Vec<String>) }
@@ -235,11 +237,14 @@ pub fn serve(listen: Listen, handler: Arc<dyn Fn(Request) -> Response + Send + S
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "--listen needs an address such as 127.0.0.1:7878")
             })?.ip();
             // Without a login only this machine may connect.
-            if !ip.is_loopback() && access.auth.is_none() {
+            if !ip.is_loopback() && access.auth.is_none() && !access.auth_off {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-                    "--listen on a non-loopback address needs IX_USER and IX_PASSWORD (or IX_PASSWORD_FILE)"));
+                    "--listen on a non-loopback address needs IX_USER and IX_PASSWORD (or IX_PASSWORD_FILE), \
+                     or IX_AUTH=off for a read-only setup"));
             }
-            let host = match (access.hosts, access.auth.is_some()) {
+            // Without a login the Host header is only checked on loopback; with the login off on
+            // purpose the server is meant to be reached by its network name.
+            let host = match (access.hosts, access.auth.is_some() || access.auth_off) {
                 (Some(list), _) => HostCheck::List(list),
                 (None, true) => HostCheck::Off,
                 (None, false) => HostCheck::Local,
@@ -341,9 +346,9 @@ mod tests {
     #[test]
     fn refuses_a_network_listener_without_login() {
         let handler: Arc<dyn Fn(Request) -> Response + Send + Sync> = Arc::new(|_| Response::json(serde_json::json!({})));
-        let err = serve(Listen::Tcp("0.0.0.0:0".into()), handler.clone(), Access { auth: None, hosts: None }).unwrap_err();
+        let err = serve(Listen::Tcp("0.0.0.0:0".into()), handler.clone(), Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
         assert!(err.to_string().contains("IX_USER"));
-        let err = serve(Listen::Tcp("nas:7878".into()), handler, Access { auth: None, hosts: None }).unwrap_err();
+        let err = serve(Listen::Tcp("nas:7878".into()), handler, Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
         assert!(err.to_string().contains("address"));
     }
 }

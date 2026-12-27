@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 fn usage() -> ! {
     eprintln!("usage: inventoryx serve [--socket PATH | --listen ADDR:PORT] [--index-dir auto|off|PATH]\n       inventoryx scan PATH\n\
-               login (needed for any --listen address except loopback): IX_USER and IX_PASSWORD or IX_PASSWORD_FILE;\n\
+               login (needed for any --listen address except loopback): IX_USER and IX_PASSWORD or IX_PASSWORD_FILE,\n\
+               or IX_AUTH=off while nothing can be deleted (not with IX_DELETE_ROOTS);\n\
                IX_ALLOWED_HOSTS: comma separated names the server may be reached by");
     std::process::exit(2);
 }
@@ -36,11 +37,18 @@ fn read_access() -> Result<http::Access, String> {
                         .trim_end_matches(['\r', '\n']).to_string()),
         None => None,
     };
-    let auth = auth::Auth::new(var("IX_USER"), var("IX_PASSWORD").or(from_file))?;
+    // Deleting always needs the login; IX_DELETE_ROOTS (the folders that may be deleted from)
+    // therefore rules out IX_AUTH=off.
+    let (auth, auth_off) = auth::Auth::setup(var("IX_AUTH").as_deref(), var("IX_USER"),
+                                             var("IX_PASSWORD").or(from_file), var("IX_DELETE_ROOTS").is_some())?;
+    if auth_off {
+        eprintln!("inventoryx: IX_AUTH=off: anyone who can reach this port can see the drives. \
+                   Fine while they are mounted read-only; deleting needs the login.");
+    }
     let hosts = var("IX_ALLOWED_HOSTS").map(|v| {
         v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(String::from).collect()
     });
-    Ok(http::Access { auth, hosts })
+    Ok(http::Access { auth, hosts, auth_off })
 }
 
 fn main() {

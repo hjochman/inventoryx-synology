@@ -32,6 +32,31 @@ impl Auth {
         }
     }
 
+    /// The login from the environment: `switch` is IX_AUTH, `delete_roots` tells whether
+    /// IX_DELETE_ROOTS names anything. Returns the login and whether it was switched off on purpose.
+    /// `IX_AUTH=off` is only allowed while nothing can be deleted: deleting always needs the login.
+    pub fn setup(switch: Option<&str>, user: Option<String>, password: Option<String>, delete_roots: bool)
+        -> Result<(Option<Auth>, bool), String> {
+        let off = match switch.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("on") => false,
+            Some("off") => true,
+            Some(other) => return Err(format!("IX_AUTH must be on or off, not \"{other}\"")),
+        };
+        if off {
+            if delete_roots {
+                return Err("IX_AUTH=off cannot be combined with IX_DELETE_ROOTS: deleting needs the login. \
+                            Remove IX_DELETE_ROOTS, or remove IX_AUTH=off and set IX_USER and IX_PASSWORD".into());
+            }
+            // Credentials left in the settings are ignored while the login is off.
+            return Ok((None, true));
+        }
+        let auth = Auth::new(user, password)?;
+        if delete_roots && auth.is_none() {
+            return Err("IX_DELETE_ROOTS needs the login: set IX_USER and IX_PASSWORD (or IX_PASSWORD_FILE)".into());
+        }
+        Ok((auth, false))
+    }
+
     pub fn check(&self, authorization: &str) -> Verdict { self.check_at(authorization, Instant::now()) }
 
     fn check_at(&self, authorization: &str, now: Instant) -> Verdict {
@@ -153,6 +178,31 @@ mod tests {
                        (Some("a:b"), Some("c"))] {
             assert!(Auth::new(u.map(String::from), p.map(String::from)).is_err());
         }
+    }
+
+    #[test]
+    fn login_can_be_switched_off_only_while_nothing_can_be_deleted() {
+        let creds = || (Some("alice".to_string()), Some("pw".to_string()));
+        let (u, p) = creds();
+        // Normal: the login is on.
+        let (a, off) = Auth::setup(None, u.clone(), p.clone(), false).unwrap();
+        assert!(a.is_some() && !off);
+        assert!(Auth::setup(Some("on"), u.clone(), p.clone(), true).unwrap().0.is_some());
+        // Off: no login, and credentials left behind are ignored.
+        for sw in ["off", "OFF"] {
+            let (a, off) = Auth::setup(Some(sw), None, None, false).unwrap();
+            assert!(a.is_none() && off);
+        }
+        assert!(Auth::setup(Some("off"), u.clone(), p.clone(), false).unwrap().0.is_none());
+        // Enabling deletion forces the login back on, whatever else is set.
+        assert!(Auth::setup(Some("off"), None, None, true).err().unwrap().contains("IX_DELETE_ROOTS"));
+        assert!(Auth::setup(Some("off"), u.clone(), p.clone(), true).is_err());
+        assert!(Auth::setup(None, None, None, true).err().unwrap().contains("needs the login"));
+        // No login and no switch is still allowed (the server then only listens on loopback).
+        assert_eq!(Auth::setup(None, None, None, false).map(|(a, o)| (a.is_none(), o)), Ok((true, false)));
+        // A typo in the switch never leaves the server open.
+        assert!(Auth::setup(Some("of"), None, None, false).is_err());
+        assert!(Auth::setup(Some("0"), None, None, false).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ Web-Oberfläche im Stil von Disk Inventory X, die als Container auf einer **Syno
 
 Das Cargo-Paket heißt `inventoryx-synology`, das Binary `inventoryx`. Die Unraid-Plugin-Dateien sind entfernt.
 
-Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 6 sind im Code fertig (84 Tests; Phase 4 = Hardlinks), als Nächstes kommt Phase 7 (Löschen, dazu `IX_AUTH=off`, nur ohne `IX_DELETE_ROOTS`). Auf der NAS ist noch nichts gestartet getestet.
+Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 6 sind im Code fertig (Phase 4 = Hardlinks), von Phase 7 ist Teil a fertig (`IX_AUTH=off`, nur ohne `IX_DELETE_ROOTS`, 85 Tests), als Nächstes kommt Teil b (Löschen auf der Synology). Auf der NAS ist noch nichts gestartet getestet.
 
 ## Entscheidungen des Nutzers (final, nicht erneut aufrollen)
 
