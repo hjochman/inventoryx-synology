@@ -59,6 +59,16 @@ Messdaten: `testdata/private/mountinfo-ds1522plus.txt` (**nur lokal, nicht im Gi
 - **Docker-Falle:** Bei Docker vor 25 (Container Manager 24.x) gilt `:ro` bei einem Bind-Mount nur für den obersten Mount. Untermounts in `/volume1` (die `all_shares`) blieben schreibbar. Die Software schreibt dort nie, die Rechte sind auf `DAC_READ_SEARCH` begrenzt, und wir betreten `@appdata` nicht. Sicherheitshalber werden die externen Laufwerke einzeln eingehängt. **Bestätigt:** Der Container Manager nutzt Docker 24.0.2, die Einschränkung gilt also.
 - **Idee für Hot-Plug:** Ein Aufgabenplaner-Skript auf der NAS vergleicht alle paar Minuten `/proc/mounts` und startet den Container neu, wenn sich die externen Laufwerke ändern. Optional, nicht Teil der ersten Version.
 
+### Erste Messungen auf der NAS (Image `inventoryx-synology:local`, UBI 9)
+
+- Container-Build in etwa 3 Minuten, 55 Tests im Build grün, Image startet und scannt.
+- **Backup-Laufwerk (HFS+, read-only):** 725.124 Dateien, 7.573.222.191.104 Byte belegt, 77 s, Index 78 MB RAM, 0 nicht lesbar. `du -s --block-size=1` liefert **dieselbe Zahl auf das Byte genau**.
+- Das beweist nur die Übereinstimmung mit `du`, nicht die Hardlink-Erkennung (beide zählen gleich). Ob der Linux-HFS+-Treiber `st_nlink`/`st_ino` richtig liefert, prüft `find -links +1` (Anzahl Dateien gegen Anzahl verschiedener Inodes).
+- Beim Scan als PID 1 ignoriert das Programm SIGTERM (`timeout`/`docker stop` greifen nicht). Gegenmaßnahme: `init: true` in Compose, später ein eigener Signal-Handler.
+- **Hänger beim Container-Start, Ursache gefunden:** Nicht `/volume1`, sondern `satashare2-1` (`sata5p1`, HFS+, rw). Dort hängen vier Hyper-Backup-`img_worker` im Kernel (Zustand `DN`) seit 37 Tagen. Jeder Mount dieses Dateisystems blockiert (`runc` im Zustand `D`, `dmesg`: `do_mount → down_write`), der Container bleibt auf `Created` und lässt sich bis zum NAS-Neustart nicht entfernen. Das Laufwerk wird nicht eingehängt, bis es gesund ist. Ob `/volume1` allein unproblematisch ist, zeigt der Test nach dem Neustart.
+- **Endgültige Ursache (aus `dmesg`):** Ein Deadlock im HFS+-Treiber von DSM (Linux 4.4.302). Beim Schreiben ruft `hfsplus_file_extend` über `hfsplus_ext_read_extent` und `hfsplus_bmap_reserve` wieder `hfsplus_file_extend` auf und wartet in `hfsplus_find_init` auf die Sperre, die es selbst hält. Keine I/O-Fehler. Nur ein NAS-Neustart löst das. **HFS+ ist unter DSM zum Schreiben nicht belastbar**, das Hyper-Backup-Ziel und ein künftiges `rsync --link-dest`-Skript gehören auf ext4/Btrfs. Das HFS+-Backup-Laufwerk bleibt an der NAS nur lesend.
+- **Folgerung für die Software:** Ein hängendes Dateisystem darf den ganzen Container nicht lahmlegen. Die Laufwerksliste muss ohne Zugriff auf blockierte Mounts auskommen (kein `statvfs`/`stat` im Hauptthread ohne Zeitlimit, Scans einzelner Ziele in eigenen Threads).
+
 ## Automatische Erkennung der Laufwerke
 
 Der Container bekommt das Host-Root-Dateisystem lesend unter `/host` eingehängt, mit `rslave`. Später eingesteckte USB-Platten erscheinen dadurch ohne Neustart.
@@ -162,17 +172,17 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 
 - `Dockerfile` (Multi-Stage):
   1. Builder `registry.access.redhat.com/ubi9/ubi` mit `rust-toolset` aus den UBI-Repos (Rust 1.97, kein Red-Hat-Abo nötig; unsere Abhängigkeiten verlangen höchstens 1.71). Führt `cargo test` aus. Schlägt ein Test fehl, schlägt der Build fehl. Prüft per `ldd`, dass das Binary nur erwartete Bibliotheken braucht.
-  2. Das Endimage ist `registry.access.redhat.com/ubi9/ubi-micro` (kein Paketmanager, keine Shell) mit Binary, `libgcc_s` und `/licenses/LICENSE`.
+  2. Das Endimage ist `registry.access.redhat.com/ubi9/ubi` (mit Shell und `curl` für den Healthcheck; `ubi9/ubi-micro` wäre kleiner, hat aber beides nicht) mit Binary, `libgcc_s` und `/licenses/LICENSE`. Der Build prüft `curl --version`.
   - UBI 9 statt 10, weil UBI 10 die CPU-Basis x86-64-v3 voraussetzt. Das Binary ist dynamisch gegen glibc gelinkt, nicht mehr statisch (musl).
   - Alternative: *Red Hat Hardened Images* (distroless, seit Mai 2026 verfügbar) sind nicht UBI-basiert. Sie kämen nur in Frage, wenn UBI-Micro nicht genügt.
 - `docker-compose.yml` für ein Container-Manager-Projekt:
-  - `build: context: .`, `restart: unless-stopped`, Port `7878`.
+  - `build: context: .`, `restart: unless-stopped`, Port `5858` (Host) auf `7878` (Container).
   - Volumes: `/:/host:ro,rslave` und `/volume1/docker/inventoryx:/data`.
   - Umgebung: `IX_USER`, `IX_PASSWORD`, `IX_HOST_ROOT=/host`.
   - `read_only: true`, `cap_drop: [ALL]` mit `cap_add: [DAC_READ_SEARCH]` (root ohne diese Capability kann fremde, restriktiv geschützte Dateien nicht lesen), `security_opt: [no-new-privileges:true]`. Für das Löschen (Phase 7) wären zusätzlich `DAC_OVERRIDE` und `FOWNER` nötig, und zwar nur in einer eigenen Compose-Datei.
 - Quellcode auf dem NAS: Der Fork liegt unter `/volume1/docker/inventoryx/src` (per `git clone` über SSH oder ZIP). Falls der Container Manager `build: context: <git-URL>` unterstützt, nehmen wir das.
 - Update: `git pull`, dann im Projekt „Neu erstellen“ (Build ohne Cache).
-- Betrieb: HTTPS über den DSM-Reverse-Proxy (Systemsteuerung → Anmeldeportal → Erweitert). Der Healthcheck prüft `/api/status`.
+- Betrieb: HTTPS über den DSM-Reverse-Proxy (Systemsteuerung → Anmeldeportal → Erweitert). Der Healthcheck in der Compose-Datei ruft `/api/status` mit `curl` und den Zugangsdaten auf.
 
 ## Phasen
 
@@ -180,7 +190,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 |---|---|---|
 | 0 | **erledigt:** Unraid-Ballast entfernt, Repo `inventoryx-synology`, `README.md`, `agent.md`, `CHANGELOG.md` | `cargo test`: 54 grün |
 | 1 | **Dateien angelegt**; erster Build auf der DS1522+: Tests (55) und Release-Build grün, `ldd`-Prüfung grün, Export des Endimages scheiterte (`failed to get layer`), ein `COPY` statt vier hat das behoben; Image gebaut, Start scheiterte an `rslave` (Fallback mit expliziten Mounts) | Image baut, Tests im Build grün |
-| 2 | Listener, Basic Auth, Host-/Origin-Check | Tests, Zugriff nur mit Login |
+| 2 | **Code fertig:** Listener, Basic Auth (`auth.rs`, Sperre nach 5 Fehlversuchen), Host-Liste (`IX_ALLOWED_HOSTS`), Origin-Prüfung für POST; Compose mit `command` und `.env`. Healthcheck per `curl`. Offen: Start auf der NAS, SIGTERM-Handler | 65 Tests grün, lokaler Test mit `curl`: 401/200/400/403/429 |
 | 3 | `Platform::Synology`: Volumes, USB/eSATA, Shared Folders, Pfad-Beschränkung, bekannte Laufwerke, Scans pro Ziel | Tests mit Fixture-`mountinfo`, dann echtes NAS |
 | 4 | **Hardlinks:** deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“ | Fixture-Tests, Vergleich mit `du` auf dem Backup-Laufwerk |
 | 5 | Synology-Ordner (`@eaDir`, `#snapshot`, `#recycle`) | Größen gegen DSM-Speicher-Manager prüfen |

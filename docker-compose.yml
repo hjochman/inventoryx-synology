@@ -9,12 +9,37 @@ services:
     image: inventoryx-synology:local
     container_name: inventoryx
     restart: unless-stopped
+    # Kleiner Init-Prozess als PID 1: Das Programm hat keinen eigenen SIGTERM-Handler,
+    # als PID 1 würde es `docker stop` ignorieren.
+    init: true
 
-    # Stand Phase 1: Der Server lauscht noch nur auf 127.0.0.1 im Container, die
-    # Weboberfläche ist von außen also noch NICHT erreichbar. Das kommt mit Phase 2
-    # (Anmeldung); dann gilt `--listen 0.0.0.0:7878` und IX_USER/IX_PASSWORD.
+    # Der Server lauscht im Container auf allen Adressen und verlangt eine Anmeldung.
+    # Ohne IX_USER und IX_PASSWORD startet er nicht. Beide stehen in der Datei `.env`
+    # neben dieser Datei (nicht im Repository), Beispiel:
+    #   IX_USER=benutzername
+    #   IX_PASSWORD=ein-langes-passwort
+    #   IX_ALLOWED_HOSTS=nas.example.de,192.168.1.10
+    # IX_ALLOWED_HOSTS (optional) nennt die Namen, unter denen die Seite erreichbar ist
+    # (ohne Port). Ist die Liste gesetzt, werden andere Host-Header abgewiesen. Hinter dem
+    # DSM-Reverse-Proxy gehört auch der Name hinein, den der Proxy weiterreicht.
+    # HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy).
+    command: ["serve", "--listen", "0.0.0.0:7878", "--index-dir", "/data"]
+    environment:
+      IX_USER: ${IX_USER:?IX_USER fehlt in der .env}
+      IX_PASSWORD: ${IX_PASSWORD:?IX_PASSWORD fehlt in der .env}
+      IX_ALLOWED_HOSTS: ${IX_ALLOWED_HOSTS:-}
+    # Prüft über die Anmeldung, dass der Server antwortet. Der Host-Header 127.0.0.1 ist
+    # immer erlaubt, auch mit IX_ALLOWED_HOSTS. Bei Fehlversuchen von außen (Sperre, 429)
+    # kann der Container kurz als „unhealthy“ gelten, er wird deswegen nicht neu gestartet.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 -o /dev/null -u \"$$IX_USER:$$IX_PASSWORD\" http://127.0.0.1:7878/api/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
     ports:
-      - "7878:7878"
+      # Host-Port 5858 (7878 ist auf der NAS belegt), im Container weiter 7878.
+      - "5858:7878"
 
     volumes:
       # Die Laufwerke der Synology, nur lesend. Das gesamte Root-Dateisystem mit `rslave`
@@ -26,7 +51,9 @@ services:
       # Externe Laufwerke einzeln einhängen, damit `:ro` sicher für genau diesen Mount gilt.
       - /volume1:/host/volume1:ro
       - /volumeSATA1/satashare1-1:/host/volumeSATA1/satashare1-1:ro
-      - /volumeSATA2/satashare2-1:/host/volumeSATA2/satashare2-1:ro
+      # NICHT einhängen, solange der Hyper-Backup-Job auf diesem Laufwerk im Kernel hängt:
+      # Der Mount blockiert dann im Kernel (runc im Zustand D) und der Container startet nie.
+      # - /volumeSATA2/satashare2-1:/host/volumeSATA2/satashare2-1:ro
       # - /volumeUSB1/usbshare1-1:/host/volumeUSB1/usbshare1-1:ro
       # Gespeicherte Scans und Einstellungen.
       - /volume1/docker/inventoryx/data:/data

@@ -7,18 +7,30 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 ## [Unveröffentlicht]
 
 ### Hinzugefügt
+- `.env.example`: Vorlage für `IX_USER`, `IX_PASSWORD` und `IX_ALLOWED_HOSTS` (nur erfundene Werte).
+- `docker-compose.yml`: `healthcheck` (alle 30 s, `curl` mit Anmeldung auf `/api/status`).
 - `PLAN.md`: Plan für die Anpassung an Synology (DS1522+, DSM 7, Container Manager), inklusive Laufwerkserkennung, Hardlink-Behandlung, abgesichertem Löschen und zweisprachiger Oberfläche.
 - `agent.md`: Hinweise für KI-Agenten und Mitwirkende (Aufbau, Befehle, Regeln, Besonderheiten zu Hardlinks und HFS+).
 - Plan: Abschnitte zu HFS+ auf dem Backup-Laufwerk und zur Repository-Strategie (vom Fork lösen, umbenennen, Herkunft ausweisen).
 - `CHANGELOG.md`: dieses Dokument.
 - `Dockerfile` (Multi-Stage auf Red Hat UBI 9: Builder `ubi9/ubi` mit `rust-toolset` führt `cargo test` aus und baut das Release-Binary, Endimage `ubi9/ubi-micro` ohne Paketmanager und Shell, mit `/licenses/LICENSE`), `.dockerignore` und `docker-compose.yml` für den Container Manager (Host-Dateisystem lesend unter `/host`, `/data` für Scans, `read_only`, nur `DAC_READ_SEARCH`). Der Server lauscht noch auf `127.0.0.1`, von außen erreichbar wird er erst mit der Anmeldung in Phase 2.
+- Phase 2: Anmeldung per HTTP Basic Auth (`src/auth.rs`, neu). Zugangsdaten über `IX_USER` und `IX_PASSWORD` oder `IX_PASSWORD_FILE`, Vergleich in konstanter Zeit. Nach 5 Fehlversuchen innerhalb von 60 s antwortet der Server bis zum Ablauf des Fensters mit 429 (auch bei richtigem Passwort). Alle Routen sind geschützt, auch die Oberfläche.
+- Phase 2: `IX_ALLOWED_HOSTS` (kommagetrennte Namen) begrenzt den `Host`-Header. POST-Anfragen mit einem `Origin` einer anderen Seite werden mit 403 abgewiesen (Schutz vor Anfragen aus fremden Webseiten).
+- Phase 2: 10 neue Tests für Base64, Anmeldung, Sperre, Host-Liste, Origin-Prüfung und den Start ohne Zugangsdaten.
 
 ### Behoben
 - `Dockerfile`: Das Endimage bekommt Binary, `libgcc_s`, `/data` und Lizenz mit einem einzigen `COPY` aus `/rootfs`. Beim ersten Build auf der Synology scheiterte der Export des Images (`failed to get layer`) nach mehreren aufeinanderfolgenden `COPY --from`-Schritten.
 
 - `docker-compose.yml`: Explizite Mounts statt `/:/host:ro,rslave`. DSM lehnt `rslave` auf dem Root-Dateisystem ab, auch `/volume1` und die externen Laufwerke sind `private`. Eingetragen sind `/volume1`, `/volumeSATA1/satashare1-1` und `/volumeSATA2/satashare2-1`.
 
+- `docker-compose.yml`: Host-Port 5858 statt 7878, weil 7878 auf der NAS belegt ist. `init: true`, damit das Programm als PID 1 Signale (`docker stop`) nicht ignoriert.
+
+- `docker-compose.yml`: `satashare2-1` ist nicht mehr eingehängt. Der Mount blockierte im Kernel, weil dort ein Hyper-Backup-Job seit 37 Tagen hing.
+
 ### Geändert
+- `Dockerfile`: Das Endimage ist jetzt `ubi9/ubi` statt `ubi9/ubi-micro`, damit `curl` für den Healthcheck vorhanden ist. Der Build prüft mit `curl --version`, dass es da ist. Das Image wird dadurch größer und enthält Shell und Paketmanager.
+- `--listen` akzeptiert jetzt jede Adresse (z. B. `0.0.0.0:7878`), aber nur mit Zugangsdaten. Ohne sie startet der Server nur auf einer Loopback-Adresse (Verhalten wie bisher, dort gilt weiter der Host-Check auf `localhost`/`127.0.0.1`/`::1`). Unvollständige Zugangsdaten (nur Benutzer oder nur Passwort) sind ein Startfehler. `src/http.rs`: Der Unix-Socket-Betrieb für Unraid ist unverändert.
+- `docker-compose.yml`: Der Server lauscht im Container auf `0.0.0.0:7878`, `IX_USER` und `IX_PASSWORD` kommen aus einer `.env`-Datei (nicht im Repository).
 - `README.md` komplett neu geschrieben: Herkunft, Ziele, Status und Entwicklungs-Hinweise. Das Ausgangsprojekt ist verlinkt.
 - Repository vom Fork gelöst und in `inventoryx-synology` umbenannt. Das Ausgangsprojekt ist als Remote `upstream` eingetragen.
 - `Cargo.toml`: Paket heißt jetzt `inventoryx-synology`, die Beschreibung nennt Synology und das Ausgangsprojekt. Das Binary heißt weiter `inventoryx`.
@@ -29,4 +41,5 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 - `screenshots/` (Unraid-Aufnahmen des Ausgangsprojekts). Neue Screenshots kommen mit dem Synology-Stand.
 
 ### Hinweise
-- Der Rust-Code ist unverändert gegenüber dem Ausgangsstand (Unraid-Logik in `platform.rs` und `api.rs` bleibt bis zu den Phasen 2 und 3 bestehen). `cargo test`: 54 Tests, alle grün (macOS, Rust 1.101).
+- Phase 2 ändert `src/http.rs`, `src/main.rs` und fügt `src/auth.rs` hinzu. Die Unraid-Logik in `platform.rs` und `api.rs` bleibt bis zur Phase 3 bestehen. `cargo test`: 65 Tests, alle grün (macOS, Rust 1.101).
+- Der Healthcheck in `docker-compose.yml` ruft `/api/status` mit `curl` und den Zugangsdaten auf. Ein Healthcheck als Unterbefehl des Programms ist nicht nötig.

@@ -6,6 +6,7 @@
 // either version 3 of the License, or any later version.
 
 mod api;
+mod auth;
 mod guard;
 mod remove;
 mod http;
@@ -20,8 +21,25 @@ mod stats;
 use std::sync::Arc;
 
 fn usage() -> ! {
-    eprintln!("usage: inventoryx serve [--socket PATH | --listen ADDR:PORT] [--index-dir auto|off|PATH]\n       inventoryx scan PATH");
+    eprintln!("usage: inventoryx serve [--socket PATH | --listen ADDR:PORT] [--index-dir auto|off|PATH]\n       inventoryx scan PATH\n\
+               login (needed for any --listen address except loopback): IX_USER and IX_PASSWORD or IX_PASSWORD_FILE;\n\
+               IX_ALLOWED_HOSTS: comma separated names the server may be reached by");
     std::process::exit(2);
+}
+
+/// Login and allowed host names from the environment.
+fn read_access() -> Result<http::Access, String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let from_file = match var("IX_PASSWORD_FILE") {
+        Some(p) => Some(std::fs::read_to_string(&p).map_err(|e| format!("IX_PASSWORD_FILE {p}: {e}"))?
+                        .trim_end_matches(['\r', '\n']).to_string()),
+        None => None,
+    };
+    let auth = auth::Auth::new(var("IX_USER"), var("IX_PASSWORD").or(from_file))?;
+    let hosts = var("IX_ALLOWED_HOSTS").map(|v| {
+        v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(String::from).collect()
+    });
+    Ok(http::Access { auth, hosts })
 }
 
 fn main() {
@@ -50,10 +68,11 @@ fn main() {
                 eprintln!("inventoryx: on Unraid use --socket; a network port would bypass the login");
                 std::process::exit(2);
             }
+            let access = read_access().unwrap_or_else(|e| { eprintln!("inventoryx: {e}"); std::process::exit(2) });
             let app = api::App::new(platform, store);
             app.load_saved();
             let handler = Arc::new(move |req| app.handle(req));
-            if let Err(e) = http::serve(listen, handler) {
+            if let Err(e) = http::serve(listen, handler, access) {
                 eprintln!("inventoryx: {e}");
                 std::process::exit(1);
             }

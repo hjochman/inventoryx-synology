@@ -6,3 +6,6 @@ docs/superpowers/
 
 # Private Messdaten von der eigenen NAS (Share-Namen, Pfade): nie einchecken.
 testdata/private/
+
+# Zugangsdaten für das Compose-Projekt (IX_USER, IX_PASSWORD): nie einchecken.
+.env

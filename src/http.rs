@@ -1,11 +1,13 @@
-// InventoryX — a minimal HTTP/1.1 server over a Unix socket or localhost TCP.
-// One request per connection; the Unraid web server (or a browser in development) is
-// the only client.
+// InventoryX — a minimal HTTP/1.1 server over a Unix socket or TCP.
+// One request per connection. On a Unix socket the Unraid web server is the only client.
+// On TCP (Synology container) every request needs the login, see `Access`.
 // GPL-3.0-or-later.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
+
+use crate::auth::{Auth, Verdict};
 
 pub struct Request {
     pub method: String,
@@ -68,22 +70,80 @@ pub fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     (percent_decode(&path.replace('+', "%2B")), query)
 }
 
+/// The name in a Host header or Origin authority, without the port.
+fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    }
+}
+
 /// Whether a Host header names this machine. A page on another site that points its own
 /// name at 127.0.0.1 (DNS rebinding) sends its own name here and is refused.
 pub fn local_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => host.split(':').next().unwrap_or(""),
-    };
-    matches!(name, "localhost" | "127.0.0.1" | "::1")
+    matches!(host_name(host), "localhost" | "127.0.0.1" | "::1")
 }
 
-fn host_of(head: &str) -> &str {
+fn header<'a>(head: &'a str, name: &str) -> &'a str {
     head.split("\r\n").skip(1)
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.trim()).unwrap_or("")
 }
+
+/// Settings for a TCP listener. `auth`: the login, required for any non-loopback address.
+/// `hosts`: names the server may be reached by (IX_ALLOWED_HOSTS); without them the Host
+/// header is only checked when there is no login.
+pub struct Access {
+    pub auth: Option<Auth>,
+    pub hosts: Option<Vec<String>>,
+}
+
+enum HostCheck { Off, Local, List(Vec<String>) }
+
+struct Policy {
+    host: HostCheck,
+    auth: Option<Auth>,
+}
+
+impl Policy {
+    fn host_allowed(&self, host: &str) -> bool {
+        match &self.host {
+            HostCheck::Off => true,
+            HostCheck::Local => local_host(host),
+            HostCheck::List(l) => local_host(host) || self.listed(l, host),
+        }
+    }
+
+    fn listed(&self, list: &[String], host: &str) -> bool {
+        list.iter().any(|h| h.eq_ignore_ascii_case(host_name(host)))
+    }
+
+    /// Checks Host, login and (for POST) Origin on the request head, before the body is read.
+    fn check(&self, head: &str, method: &str) -> Result<(), Response> {
+        let host = header(head, "host");
+        if !self.host_allowed(host) { return Err(bad_request()); }
+        if let Some(auth) = &self.auth {
+            match auth.check(header(head, "authorization")) {
+                Verdict::Allowed => {}
+                Verdict::Denied => return Err(Response::error(401, "Authentication required")),
+                Verdict::Locked => return Err(Response::error(429, "Too many failed logins, try again later")),
+            }
+        }
+        // A browser sends Origin on every cross-site POST; it must be this site.
+        // Other clients send none.
+        let origin = header(head, "origin");
+        if method == "POST" && !origin.is_empty() {
+            let authority = origin.split_once("://").map_or(origin, |(_, a)| a);
+            let own = authority.eq_ignore_ascii_case(host)
+                || matches!(&self.host, HostCheck::List(l) if self.listed(l, authority));
+            if !own { return Err(Response::error(403, "Origin not allowed")); }
+        }
+        Ok(())
+    }
+}
+
+fn bad_request() -> Response { Response::error(400, "Bad request") }
 
 /// Parses the request line and headers. Returns method, target and Content-Length.
 pub fn parse_head(head: &str) -> Option<(String, String, usize)> {
@@ -105,44 +165,46 @@ const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 
 #[cfg(test)]
-fn read_request(stream: &mut impl Read) -> Option<Request> { read_request_checked(stream, false) }
+fn read_request(stream: &mut impl Read) -> Option<Request> { read_request_checked(stream, None).ok() }
 
-fn read_request_checked(stream: &mut impl Read, check_host: bool) -> Option<Request> {
+fn read_request_checked(stream: &mut impl Read, policy: Option<&Policy>) -> Result<Request, Response> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let head_end = loop {
         if let Some(p) = memchr::memmem::find(&buf, b"\r\n\r\n") { break p; }
-        if buf.len() > MAX_HEAD { return None; }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 { return None; }
+        if buf.len() > MAX_HEAD { return Err(bad_request()); }
+        let n = stream.read(&mut chunk).map_err(|_| bad_request())?;
+        if n == 0 { return Err(bad_request()); }
         buf.extend_from_slice(&chunk[..n]);
     };
-    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
-    if check_host && !local_host(host_of(head)) { return None; }
-    let (method, target, len) = parse_head(head)?;
-    if len > MAX_BODY { return None; }
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| bad_request())?;
+    let (method, target, len) = parse_head(head).ok_or_else(bad_request)?;
+    if let Some(p) = policy { p.check(head, &method)?; }
+    if len > MAX_BODY { return Err(bad_request()); }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < len {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 { return None; }
+        let n = stream.read(&mut chunk).map_err(|_| bad_request())?;
+        if n == 0 { return Err(bad_request()); }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(len);
     let (path, query) = parse_target(&target);
-    Some(Request { method, path, query, body })
+    Ok(Request { method, path, query, body })
 }
 
-fn handle<S: Read + Write>(mut stream: S, check_host: bool, handler: &(dyn Fn(Request) -> Response + Send + Sync)) {
-    let resp = match read_request_checked(&mut stream, check_host) {
-        Some(req) => handler(req),
-        None => Response::error(400, "Bad request"),
+fn handle<S: Read + Write>(mut stream: S, policy: Option<&Policy>, handler: &(dyn Fn(Request) -> Response + Send + Sync)) {
+    let resp = match read_request_checked(&mut stream, policy) {
+        Ok(req) => handler(req),
+        Err(resp) => resp,
     };
-    let reason = match resp.status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found",
-                                     405 => "Method Not Allowed", 409 => "Conflict", _ => "Error" };
+    let reason = match resp.status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+                                     404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
+                                     429 => "Too Many Requests", _ => "Error" };
+    let challenge = if resp.status == 401 { "WWW-Authenticate: Basic realm=\"InventoryX\", charset=\"UTF-8\"\r\n" } else { "" };
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        resp.status, reason, resp.content_type, resp.body.len());
+         X-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        resp.status, reason, resp.content_type, resp.body.len(), challenge);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&resp.body);
     let _ = stream.flush();
@@ -153,12 +215,12 @@ pub enum Listen {
     Tcp(String),
 }
 
-pub fn serve(listen: Listen, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) -> std::io::Result<()> {
-    fn spawn<S: Read + Write + Send + 'static>(stream: S, check_host: bool,
+pub fn serve(listen: Listen, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>, access: Access) -> std::io::Result<()> {
+    fn spawn<S: Read + Write + Send + 'static>(stream: S, policy: Option<Arc<Policy>>,
                                                handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) {
         // Layout recurses once per folder level; give it room.
         let _ = std::thread::Builder::new().stack_size(32 * 1024 * 1024)
-            .spawn(move || handle(stream, check_host, handler.as_ref()));
+            .spawn(move || handle(stream, policy.as_deref(), handler.as_ref()));
     }
     match listen {
         Listen::Unix(path) => {
@@ -166,17 +228,25 @@ pub fn serve(listen: Listen, handler: Arc<dyn Fn(Request) -> Response + Send + S
             // Only root (the Unraid web server) may connect.
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            for s in l.incoming().flatten() { spawn(s, false, handler.clone()); }
+            for s in l.incoming().flatten() { spawn(s, None, handler.clone()); }
         }
         Listen::Tcp(addr) => {
-            // Development only, and only for this machine.
-            let local = addr.parse::<std::net::SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false);
-            if !local {
+            let ip = addr.parse::<std::net::SocketAddr>().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--listen needs an address such as 127.0.0.1:7878")
+            })?.ip();
+            // Without a login only this machine may connect.
+            if !ip.is_loopback() && access.auth.is_none() {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-                                               "--listen only accepts a loopback address such as 127.0.0.1:7878"));
+                    "--listen on a non-loopback address needs IX_USER and IX_PASSWORD (or IX_PASSWORD_FILE)"));
             }
+            let host = match (access.hosts, access.auth.is_some()) {
+                (Some(list), _) => HostCheck::List(list),
+                (None, true) => HostCheck::Off,
+                (None, false) => HostCheck::Local,
+            };
+            let policy = Arc::new(Policy { host, auth: access.auth });
             let l = std::net::TcpListener::bind(&addr)?;
-            for s in l.incoming().flatten() { spawn(s, true, handler.clone()); }
+            for s in l.incoming().flatten() { spawn(s, Some(policy.clone()), handler.clone()); }
         }
     }
     Ok(())
@@ -209,9 +279,71 @@ mod tests {
         assert_eq!(req.body, b"hello");
         assert_eq!(req.q("x"), "1");
         assert!(read_request(&mut &b"GET / HTTP/1.1\r\n"[..]).is_none());
-        let evil = b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n";
-        assert!(read_request_checked(&mut &evil[..], true).is_none());
-        let ok = b"GET /api/status HTTP/1.1\r\nhost: localhost:7878\r\n\r\n";
-        assert!(read_request_checked(&mut &ok[..], true).is_some());
+    }
+
+    fn status(raw: &str, policy: &Policy) -> Result<(), u16> {
+        read_request_checked(&mut raw.as_bytes(), Some(policy)).map(|_| ()).map_err(|r| r.status)
+    }
+
+    fn login_policy(hosts: Option<&[&str]>) -> Policy {
+        Policy {
+            host: match hosts { Some(l) => HostCheck::List(l.iter().map(|s| s.to_string()).collect()), None => HostCheck::Off },
+            auth: Auth::new(Some("alice".into()), Some("s3cret pw".into())).unwrap(),
+        }
+    }
+
+    const LOGIN: &str = "Authorization: Basic YWxpY2U6czNjcmV0IHB3\r\n";
+
+    #[test]
+    fn local_server_without_login_checks_the_host() {
+        let local = Policy { host: HostCheck::Local, auth: None };
+        assert_eq!(status("GET /api/status HTTP/1.1\r\nHost: evil.example\r\n\r\n", &local), Err(400));
+        assert_eq!(status("GET /api/status HTTP/1.1\r\nhost: localhost:7878\r\n\r\n", &local), Ok(()));
+    }
+
+    #[test]
+    fn every_request_needs_the_login() {
+        let p = login_policy(None);
+        assert_eq!(status("GET / HTTP/1.1\r\nHost: nas:5858\r\n\r\n", &p), Err(401));
+        assert_eq!(status("GET / HTTP/1.1\r\nHost: nas:5858\r\nAuthorization: Basic YWxpY2U6eA==\r\n\r\n", &p), Err(401));
+        assert_eq!(status(&format!("GET / HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}\r\n"), &p), Ok(()));
+    }
+
+    #[test]
+    fn allowed_hosts_limit_the_host_header() {
+        let p = login_policy(Some(&["nas.example", "192.168.1.5"]));
+        let get = |host: &str| status(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n{LOGIN}\r\n"), &p);
+        assert_eq!(get("nas.example"), Ok(()));
+        assert_eq!(get("NAS.example:5858"), Ok(()));
+        assert_eq!(get("192.168.1.5:5858"), Ok(()));
+        assert_eq!(get("localhost:7878"), Ok(()));
+        assert_eq!(get("evil.example"), Err(400));
+    }
+
+    #[test]
+    fn post_from_another_origin_is_refused() {
+        let p = login_policy(None);
+        let post = |origin: &str| status(
+            &format!("POST /api/scan HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}{origin}Content-Length: 0\r\n\r\n"), &p);
+        assert_eq!(post(""), Ok(()));
+        assert_eq!(post("Origin: http://nas:5858\r\n"), Ok(()));
+        assert_eq!(post("Origin: http://evil.example\r\n"), Err(403));
+        assert_eq!(post("Origin: null\r\n"), Err(403));
+        // Behind a reverse proxy the Host header may be rewritten; the listed public name still passes.
+        let proxied = login_policy(Some(&["nas.example", "10.0.0.2"]));
+        let raw = format!("POST /api/scan HTTP/1.1\r\nHost: 10.0.0.2:7878\r\n{LOGIN}Origin: https://nas.example\r\n\r\n");
+        assert_eq!(status(&raw, &proxied), Ok(()));
+        // A GET with a foreign Origin is not a state change.
+        let get = format!("GET / HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}Origin: http://evil.example\r\n\r\n");
+        assert_eq!(status(&get, &p), Ok(()));
+    }
+
+    #[test]
+    fn refuses_a_network_listener_without_login() {
+        let handler: Arc<dyn Fn(Request) -> Response + Send + Sync> = Arc::new(|_| Response::json(serde_json::json!({})));
+        let err = serve(Listen::Tcp("0.0.0.0:0".into()), handler.clone(), Access { auth: None, hosts: None }).unwrap_err();
+        assert!(err.to_string().contains("IX_USER"));
+        let err = serve(Listen::Tcp("nas:7878".into()), handler, Access { auth: None, hosts: None }).unwrap_err();
+        assert!(err.to_string().contains("address"));
     }
 }

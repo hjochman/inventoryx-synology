@@ -3,3 +3,4 @@ target/
 .bob/
 .DS_Store
 dist/
+.env
