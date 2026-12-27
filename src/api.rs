@@ -425,7 +425,7 @@ impl App {
         };
         let mut v = json!({
             "state": state,
-            "platform": if self.platform.is_unraid() { "unraid" } else { "generic" },
+            "platform": if self.platform.is_unraid() { "unraid" } else if self.platform.is_synology() { "synology" } else { "generic" },
             "version": env!("CARGO_PKG_VERSION"),
             "can_delete": self.platform.delete_settings().enabled,
             "error": job.error,
@@ -618,7 +618,7 @@ mod tests {
         write(&root.join("films/line\nbreak.mkv"), 20_000);
         write(&root.join("pic.jpg"), 3_000);
         let store = fixture("api-store");
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into() }, Store::Dir(store.clone()));
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store.clone()));
         assert_eq!(get(&app, "/api/children", &[("node", "0")]).status, 409);
         let target = format!("path:{}", root.display());
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 200);
@@ -668,7 +668,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(st["scan"]["from_disk"], false);
-        let again = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into() }, Store::Dir(store));
+        let again = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store));
         let st2 = body(&get(&again, "/api/status", &[]));
         assert_eq!(st2["state"], "ready");
         assert_eq!(st2["scan"]["from_disk"], true);
@@ -694,7 +694,7 @@ mod tests {
     fn second_scan_while_running_is_refused_and_bad_target_rejected() {
         let root = fixture("busy");
         write(&root.join("f"), 1);
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into() }, Store::Off);
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Off);
         app.job.lock().unwrap().running = true;
         let target = format!("path:{}", String::from_utf8_lossy(root.as_os_str().as_bytes()));
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 409);
@@ -749,7 +749,7 @@ mod tests {
         std::fs::write(root.join("config/plugins/inventoryx/inventoryx.cfg"), cfg).unwrap();
         // Change times cannot be set, so wait until they are in the past before scanning.
         std::thread::sleep(std::time::Duration::from_millis(2100));
-        let platform = Platform { unraid_mnt: Some(mnt), pools_cfg: root.join("pools"), boot_config: root.join("config") };
+        let platform = Platform { unraid_mnt: Some(mnt), pools_cfg: root.join("pools"), boot_config: root.join("config"), synology: None };
         let mut app = App::new(platform, Store::Off);
         Arc::get_mut(&mut app).unwrap().remover = remover;
         assert_eq!(post(&app, "/api/scan", json!({ "target": "disk:disk1" })).status, 200);

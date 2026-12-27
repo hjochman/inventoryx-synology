@@ -38,7 +38,7 @@ Es gibt **keine GitHub Actions**. Die Qualitätssicherung ist `cargo test` lokal
 | `src/main.rs`, `src/http.rs` | Start, eigener minimaler HTTP-Server mit Host-, Anmelde- und Origin-Prüfung |
 | `src/auth.rs` | Basic Auth (`IX_USER`, `IX_PASSWORD`/`IX_PASSWORD_FILE`), Sperre nach Fehlversuchen |
 | `src/api.rs` | Routen, Scan-Verwaltung, Lösch-Ablauf |
-| `src/platform.rs` | welche Ziele es gibt (heute Unraid, künftig Synology) |
+| `src/platform.rs` | welche Ziele es gibt (Unraid; Synology über `IX_HOST_ROOT` und die Mount-Tabelle) |
 | `src/scan.rs` | paralleler Scanner, Mount-Regeln, Hardlinks |
 | `src/index.rs`, `src/persist.rs` | Index im Speicher, gespeicherter Scan |
 | `src/layout.rs`, `src/stats.rs`, `src/kinds.rs` | Treemap, Statistik, Dateiarten |

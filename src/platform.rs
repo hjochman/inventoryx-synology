@@ -1,6 +1,8 @@
 // InventoryX — what can be scanned on this machine.
 // On Unraid: the whole server, array disks, pools, user shares and unassigned devices.
 // Shares are read from the underlying disks directly, not through /mnt/user.
+// On a Synology (container with the NAS mounted under IX_HOST_ROOT): the volumes, the
+// external drives and the shared folders, found through the kernel's mount table.
 // GPL-3.0-or-later.
 
 use crate::index::Source;
@@ -8,6 +10,7 @@ use crate::scan::{fs_space, ScanSpec};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -25,7 +28,92 @@ pub struct Platform {
     pub pools_cfg: PathBuf,
     /// `/boot/config` on Unraid: Docker, VM and plugin settings.
     pub boot_config: PathBuf,
+    /// Set when running in the Synology container.
+    pub synology: Option<Synology>,
 }
+
+/// Where the NAS's own file systems appear inside the container.
+pub struct Synology {
+    /// `IX_HOST_ROOT`, normally `/host`. The compose file mounts each volume and drive below it.
+    pub host_root: PathBuf,
+    /// The kernel's mount table of this container.
+    pub mountinfo: PathBuf,
+}
+
+/// One line of the mount table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mount {
+    pub point: Vec<u8>,
+    pub fstype: String,
+    pub source: String,
+    /// Read-only in the mount options or in the file system's own options. Docker's `:ro`
+    /// only covers the top mount, and an external drive can be read-only in the super block alone.
+    pub read_only: bool,
+}
+
+pub fn parse_mounts(table: &[u8]) -> Vec<Mount> {
+    let has_ro = |opts: &[u8]| opts.split(|&b| b == b',').any(|o| o == b"ro");
+    table.split(|&b| b == b'\n').filter_map(|line| {
+        let f: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+        let sep = f.iter().position(|x| *x == b"-")?;
+        if sep < 6 || f.len() < sep + 4 { return None; }
+        Some(Mount {
+            point: crate::scan::unescape(f[4]),
+            fstype: String::from_utf8_lossy(f[sep + 1]).into_owned(),
+            source: String::from_utf8_lossy(f[sep + 2]).into_owned(),
+            read_only: has_ro(f[5]) || has_ro(f[sep + 3]),
+        })
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Eq, Ord)]
+enum DriveKind { Volume, External }
+
+/// A volume or external drive of the NAS, as mounted in the container.
+struct Drive {
+    /// Path on the NAS, such as `/volume1` or `/volumeSATA1/satashare1-1`.
+    rel: String,
+    kind: DriveKind,
+    label: String,
+    mount: Mount,
+}
+
+/// Recognises the mount names DSM uses. Anything else (system, docker, shares mounted a
+/// second time by the Container Manager) is not a drive.
+fn classify(rel: &str) -> Option<(DriveKind, String)> {
+    let mut parts = rel.strip_prefix('/')?.split('/');
+    let (first, second) = (parts.next()?, parts.next());
+    if parts.next().is_some() { return None; }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (first.strip_prefix("volume")?, second) {
+        (n, None) if number(n) => Some((DriveKind::Volume, format!("Volume {n}"))),
+        (bus, Some(share)) => {
+            let (name, n) = ["USB", "SATA"].iter().find_map(|b| bus.strip_prefix(b).map(|n| (*b, n)))?;
+            (number(n) && share.starts_with(&format!("{}share", name.to_lowercase())))
+                .then(|| (DriveKind::External, format!("{name} {n}: {share}")))
+        }
+        _ => None,
+    }
+}
+
+/// Folders at the top of a volume that are shared folders (not DSM's own, such as `@appdata`).
+fn share_name_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.starts_with(['.', '@', '#']) && name != "lost+found"
+}
+
+fn synology_shares(volume: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(volume).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().map_or(false, |t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| share_name_ok(n))
+        .collect();
+    v.sort();
+    v
+}
+
+/// How long the list of drives waits for a file system. A drive whose driver hangs (as
+/// the HFS+ driver of DSM can) must not hang the page.
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The plugin's settings that matter for deleting.
 #[derive(Debug, PartialEq)]
@@ -58,14 +146,108 @@ fn subdirs(p: &Path) -> Vec<String> {
 impl Platform {
     pub fn detect() -> Self {
         let unraid = Path::new("/var/local/emhttp").is_dir() && Path::new("/boot/config").is_dir();
+        let synology = std::env::var("IX_HOST_ROOT").ok()
+            .map(|v| v.trim_end_matches('/').to_string()).filter(|v| v.starts_with('/'))
+            .map(|v| Synology { host_root: PathBuf::from(v), mountinfo: PathBuf::from("/proc/self/mountinfo") });
         Platform {
             unraid_mnt: unraid.then(|| PathBuf::from("/mnt")),
             pools_cfg: PathBuf::from("/boot/config/pools"),
             boot_config: PathBuf::from("/boot/config"),
+            synology,
         }
     }
 
     pub fn is_unraid(&self) -> bool { self.unraid_mnt.is_some() }
+
+    pub fn is_synology(&self) -> bool { self.synology.is_some() }
+
+    /// The volumes and external drives that are mounted below the host root, volumes first.
+    fn drives(&self, syn: &Synology) -> Vec<Drive> {
+        let host = bytes(&syn.host_root);
+        let table = std::fs::read(&syn.mountinfo).unwrap_or_default();
+        let mut v: Vec<Drive> = parse_mounts(&table).into_iter().filter_map(|m| {
+            let rel = String::from_utf8(m.point.strip_prefix(host.as_slice())?.to_vec()).ok()?;
+            let (kind, label) = classify(&rel)?;
+            Some(Drive { rel, kind, label, mount: m })
+        }).collect();
+        v.sort_by(|a, b| (a.kind, &a.rel).cmp(&(b.kind, &b.rel)));
+        v.dedup_by(|a, b| a.rel == b.rel);
+        v
+    }
+
+    fn synology_targets(&self, syn: &Synology) -> Vec<Target> {
+        let drives = self.drives(syn);
+        // One thread per drive, all started before any is waited for.
+        let answers: Vec<_> = drives.iter().map(|d| {
+            let path = syn.host_root.join(d.rel.trim_start_matches('/'));
+            let volume = d.kind == DriveKind::Volume;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let space = fs_space(&bytes(&path));
+                let _ = tx.send((space, if volume { synology_shares(&path) } else { Vec::new() }));
+            });
+            rx
+        }).collect();
+        let deadline = Instant::now() + DRIVE_TIMEOUT;
+        let (mut volumes, mut externals, mut shares) = (Vec::new(), Vec::new(), Vec::new());
+        for (d, rx) in drives.iter().zip(answers) {
+            let answer = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+            let ((total, free), share_names) = answer.unwrap_or(((0, 0), Vec::new()));
+            let name = d.rel.trim_start_matches('/');
+            let mut detail = vec![d.mount.fstype.clone()];
+            if d.kind == DriveKind::External { detail.push(d.mount.source.clone()); }
+            if d.mount.read_only { detail.push("read-only".into()); }
+            if total == 0 { detail.push("not responding".into()); }
+            let detail = detail.join(", ");
+            if d.kind == DriveKind::Volume {
+                volumes.push(Target { id: format!("vol:{name}"), label: d.label.clone(), detail,
+                                      group: "Volumes", total, free });
+                for s in share_names {
+                    shares.push(Target { id: format!("share:{name}/{s}"), label: s, detail: format!("on {}", d.label),
+                                         group: "Shared folders", total: 0, free: 0 });
+                }
+            } else {
+                externals.push(Target { id: format!("ext:{name}"), label: d.label.clone(), detail,
+                                        group: "External drives", total, free });
+            }
+        }
+        volumes.into_iter().chain(externals).chain(shares).collect()
+    }
+
+    fn synology_spec(&self, syn: &Synology, id: &str) -> Option<ScanSpec> {
+        let (kind, name) = id.split_once(':').unwrap_or((id, ""));
+        let drives = self.drives(syn);
+        let spec = |label: &str, rel: &str| ScanSpec {
+            label: label.to_string(), display_root: rel.as_bytes().to_vec(),
+            sources: vec![Source { label: label.to_string(), path: bytes(&syn.host_root.join(rel.trim_start_matches('/'))) }],
+        };
+        match kind {
+            "vol" | "ext" => {
+                let want = if kind == "vol" { DriveKind::Volume } else { DriveKind::External };
+                let d = drives.iter().find(|d| d.kind == want && d.rel == format!("/{name}"))?;
+                Some(spec(&d.label, &d.rel))
+            }
+            "share" => {
+                let (volume, share) = name.split_once('/')?;
+                let d = drives.iter().find(|d| d.kind == DriveKind::Volume && d.rel == format!("/{volume}"))?;
+                if !share_name_ok(share) { return None; }
+                let rel = format!("{}/{share}", d.rel);
+                let real = syn.host_root.join(rel.trim_start_matches('/'));
+                std::fs::symlink_metadata(real).ok()?.is_dir().then(|| spec(share, &rel))
+            }
+            // A path typed in the page: resolved (`..`, links), then it must lie on a drive.
+            "path" => {
+                let user = name.trim_end_matches('/');
+                if !user.starts_with('/') { return None; }
+                let root = std::fs::canonicalize(&syn.host_root).ok()?;
+                let real = std::fs::canonicalize(syn.host_root.join(user.trim_start_matches('/'))).ok()?;
+                let rel = format!("/{}", real.strip_prefix(&root).ok()?.to_str()?);
+                drives.iter().any(|d| rel == d.rel || rel.starts_with(&format!("{}/", d.rel)))
+                    .then(|| spec(&rel, &rel))
+            }
+            _ => None,
+        }
+    }
 
     fn disks(&self, mnt: &Path) -> Vec<String> {
         let mut v: Vec<(u32, String)> = subdirs(mnt).into_iter()
@@ -189,6 +371,7 @@ impl Platform {
     }
 
     pub fn targets(&self) -> Vec<Target> {
+        if let Some(syn) = &self.synology { return self.synology_targets(syn); }
         let mut out = Vec::new();
         let Some(mnt) = &self.unraid_mnt else {
             for (label, path) in [("Computer", "/".to_string()), ("Home", std::env::var("HOME").unwrap_or_default())] {
@@ -251,6 +434,7 @@ impl Platform {
     }
 
     pub fn spec_for(&self, id: &str) -> Option<ScanSpec> {
+        if let Some(syn) = &self.synology { return self.synology_spec(syn, id); }
         let (kind, name) = id.split_once(':').unwrap_or((id, ""));
         if kind == "path" {
             if !name.starts_with('/') { return None; }
@@ -310,7 +494,7 @@ mod tests {
         write(&mnt.join("user/Media/a.mkv"), 10);
         write(&root.join("pools/cache.cfg"), 1);
         std::fs::create_dir_all(mnt.join("disks")).unwrap();
-        (Platform { unraid_mnt: Some(mnt.clone()), pools_cfg: root.join("pools"), boot_config: root.join("config") }, mnt)
+        (Platform { unraid_mnt: Some(mnt.clone()), pools_cfg: root.join("pools"), boot_config: root.join("config"), synology: None }, mnt)
     }
 
     #[test]
@@ -335,7 +519,7 @@ mod tests {
             "TYPED_DELETE_GB=\"lots\"\nALLOW_PROTECTED=\"true\"\nDELETE_ENABLED=\"YES\"\n").unwrap();
         assert_eq!(p.delete_settings(), DeleteSettings { enabled: false, typed_bytes: 10_000_000_000, allow_protected: false });
         // never on a machine that is not Unraid, whatever a file says
-        let other = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: p.boot_config.clone() };
+        let other = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: p.boot_config.clone(), synology: None };
         std::fs::write(p.boot_config.join("plugins/inventoryx/inventoryx.cfg"), "DELETE_ENABLED=\"yes\"\n").unwrap();
         assert!(!other.delete_settings().enabled);
     }
@@ -371,8 +555,149 @@ mod tests {
         assert!(p.spec_for("disk:user").is_none());
         assert!(p.spec_for("path:relative").is_none());
         assert_eq!(p.default_index_dir(), Some(mnt.join("cache/appdata/inventoryx")));
-        let none = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into() };
+        let none = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None };
         assert_eq!(none.default_index_dir(), None);
         assert_eq!(p.spec_for("path:/tmp/").unwrap().display_root, b"/tmp".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod synology_tests {
+    use super::*;
+    use crate::scan::testutil::*;
+
+    /// A pretend NAS with invented names: one volume with shares and DSM's own folders, three
+    /// external drives (one read-only in its super block only), and the second mounts of
+    /// the shares that the Container Manager makes below `@appdata`.
+    fn nas() -> (Platform, PathBuf) {
+        let root = fixture("synology");
+        let host = root.join("host");
+        for f in ["volume1/photo/a.jpg", "volume1/docs/b.txt", "volume1/@appdata/x", "volume1/#snapshot/y",
+                  "volume1/.hidden/z", "volume1/lost+found/q", "volumeSATA1/satashare1-1/f",
+                  "volumeSATA2/satashare2-1/g", "volumeUSB1/usbshare1-1/h", "other/o"] {
+            write(&host.join(f), 10);
+        }
+        std::os::unix::fs::symlink("/etc", host.join("volume1/photo/out")).unwrap();
+        let h = host.to_str().unwrap();
+        let table = format!(
+            "30 1 0:30 /@syno {h}/volume1 rw,relatime - btrfs /dev/vg1/volume_1 rw,space_cache=v2\n\
+             31 30 0:30 /@syno/photo {h}/volume1/@appdata/ContainerManager/all_shares/photo rw - btrfs /dev/vg1/volume_1 rw\n\
+             32 1 8:49 / {h}/volumeSATA1/satashare1-1 rw,relatime - hfsplus /dev/sata4p1 ro\n\
+             33 1 8:81 / {h}/volumeSATA2/satashare2-1 rw,relatime - ext4 /dev/sata5p1 rw\n\
+             34 1 8:97 / {h}/volumeUSB1/usbshare1-1 ro,relatime - ext4 /dev/usb1p1 rw\n\
+             35 30 0:31 / {h}/volume1/@docker rw - btrfs /dev/vg1/volume_1 rw\n\
+             36 1 0:5 / {h}/proc rw - proc proc rw\n");
+        let mountinfo = root.join("mountinfo");
+        std::fs::write(&mountinfo, table).unwrap();
+        let syn = Synology { host_root: host.clone(), mountinfo };
+        (Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(),
+                    synology: Some(syn) }, host)
+    }
+
+    #[test]
+    fn reads_the_read_only_flag_from_mount_and_super_block() {
+        let t = b"1 0 0:1 / /a rw,relatime - ext4 /dev/x rw\n2 0 0:2 / /b rw - hfsplus /dev/y ro\n\
+                  3 0 0:3 / /c ro - ext4 /dev/z rw\n4 0 0:4 / /d\\040e rw - ext4 /dev/w rw,ro_x\nbroken\n";
+        let m = parse_mounts(t);
+        assert_eq!(m.iter().map(|m| m.read_only).collect::<Vec<_>>(), [false, true, true, false]);
+        assert_eq!(m[3].point, b"/d e");
+        assert_eq!((m[1].fstype.as_str(), m[1].source.as_str()), ("hfsplus", "/dev/y"));
+    }
+
+    #[test]
+    fn names_only_real_drives() {
+        for (rel, label) in [("/volume1", "Volume 1"), ("/volume12", "Volume 12"),
+                             ("/volumeSATA1/satashare1-1", "SATA 1: satashare1-1"),
+                             ("/volumeUSB2/usbshare", "USB 2: usbshare")] {
+            assert_eq!(classify(rel).map(|c| c.1).as_deref(), Some(label), "{rel}");
+        }
+        for rel in ["", "/", "/proc", "/volume", "/volumeX", "/volume1/@docker", "/volume1/photo",
+                    "/volumeUSB1", "/volumeUSB1/satashare1", "/volumeSATA/satashare1-1",
+                    "/volume1/@appdata/ContainerManager/all_shares/photo", "/volumeUSB1/usbshare1-1/x"] {
+            assert!(classify(rel).is_none(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn lists_volumes_external_drives_and_shared_folders() {
+        let (p, _) = nas();
+        let t = p.targets();
+        let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["vol:volume1", "ext:volumeSATA1/satashare1-1", "ext:volumeSATA2/satashare2-1",
+                         "ext:volumeUSB1/usbshare1-1", "share:volume1/docs", "share:volume1/photo"]);
+        assert_eq!(t[1].label, "SATA 1: satashare1-1");
+        assert_eq!(t[1].detail, "hfsplus, /dev/sata4p1, read-only");
+        assert_eq!(t[2].detail, "ext4, /dev/sata5p1");
+        assert_eq!(t[3].detail, "ext4, /dev/usb1p1, read-only");
+        assert_eq!((t[0].group, t[1].group, t[4].group), ("Volumes", "External drives", "Shared folders"));
+        assert!(t[0].total > 0 && t[1].total > 0);
+        assert!(p.is_synology() && !p.is_unraid() && p.delete_facts().is_none() && !p.delete_settings().enabled);
+    }
+
+    #[test]
+    fn a_drive_without_a_mount_entry_is_not_listed() {
+        let (p, host) = nas();
+        std::fs::write(&p.synology.as_ref().unwrap().mountinfo, format!("1 0 0:1 / {}/volume1 rw - btrfs /dev/v rw\n", host.display())).unwrap();
+        let ids: Vec<String> = p.targets().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["vol:volume1", "share:volume1/docs", "share:volume1/photo"]);
+        std::fs::remove_file(&p.synology.as_ref().unwrap().mountinfo).unwrap();
+        assert!(p.targets().is_empty());
+    }
+
+    #[test]
+    fn scan_specs_point_into_the_host_root_and_show_nas_paths() {
+        let (p, host) = nas();
+        let spec = p.spec_for("vol:volume1").unwrap();
+        assert_eq!((spec.label.as_str(), spec.display_root.as_slice()), ("Volume 1", b"/volume1".as_slice()));
+        assert_eq!(spec.sources[0].path, bytes(&host.join("volume1")));
+        let ext = p.spec_for("ext:volumeSATA1/satashare1-1").unwrap();
+        assert_eq!(ext.display_root, b"/volumeSATA1/satashare1-1".to_vec());
+        assert_eq!(ext.sources[0].path, bytes(&host.join("volumeSATA1/satashare1-1")));
+        let share = p.spec_for("share:volume1/photo").unwrap();
+        assert_eq!((share.label.as_str(), share.display_root.as_slice()), ("photo", b"/volume1/photo".as_slice()));
+        // the wrong kind for a name, and names that are not drives
+        for id in ["vol:volumeSATA1/satashare1-1", "ext:volume1", "vol:volume9", "vol:proc", "ext:", "nope:volume1", "volume1"] {
+            assert!(p.spec_for(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn shared_folder_names_cannot_leave_the_volume() {
+        let (p, _) = nas();
+        for id in ["share:volume1/../other", "share:volume1/..", "share:volume1/@appdata", "share:volume1/#snapshot",
+                   "share:volume1/.hidden", "share:volume1/lost+found", "share:volume1/nope", "share:volume1/photo/out",
+                   "share:volume1/", "share:volume1", "share:volumeSATA1/f", "share:other/o"] {
+            assert!(p.spec_for(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn typed_paths_must_lie_on_a_drive() {
+        let (p, host) = nas();
+        let ok = p.spec_for("path:/volume1/photo/").unwrap();
+        assert_eq!(ok.display_root, b"/volume1/photo".to_vec());
+        assert_eq!(std::fs::canonicalize(OsStrExtPath(&ok.sources[0].path).path()).unwrap(),
+                   std::fs::canonicalize(host.join("volume1/photo")).unwrap());
+        assert!(p.spec_for("path:/volumeSATA1/satashare1-1").is_some());
+        assert!(p.spec_for("path:/volume1").is_some());
+        for id in ["path:/", "path:", "path:relative", "path:/other", "path:/volume1/../other", "path:/../..",
+                   "path:/volume1/photo/out", "path:/volume1/nope", "path:/etc", "path:/volume1/photo/../../other"] {
+            assert!(p.spec_for(id).is_none(), "{id}");
+        }
+    }
+
+    /// A scan of a share lists only that share, found through the same host root.
+    #[test]
+    fn a_share_scans_through_the_host_root() {
+        let (p, _) = nas();
+        let ix = crate::scan::start(p.spec_for("share:volume1/docs").unwrap(), std::sync::Arc::new(crate::kinds::KindTable::new()),
+                                    std::sync::Arc::new(crate::scan::Progress::default())).unwrap();
+        assert_eq!(ix.nodes[0].files, 1);
+        assert_eq!(ix.display_root, b"/volume1/docs".to_vec());
+    }
+
+    struct OsStrExtPath<'a>(&'a [u8]);
+    impl OsStrExtPath<'_> {
+        fn path(&self) -> &Path { Path::new(std::ffi::OsStr::from_bytes(self.0)) }
     }
 }

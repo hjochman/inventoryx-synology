@@ -191,7 +191,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 | 0 | **erledigt:** Unraid-Ballast entfernt, Repo `inventoryx-synology`, `README.md`, `agent.md`, `CHANGELOG.md` | `cargo test`: 54 grün |
 | 1 | **Dateien angelegt**; erster Build auf der DS1522+: Tests (55) und Release-Build grün, `ldd`-Prüfung grün, Export des Endimages scheiterte (`failed to get layer`), ein `COPY` statt vier hat das behoben; Image gebaut, Start scheiterte an `rslave` (Fallback mit expliziten Mounts) | Image baut, Tests im Build grün |
 | 2 | **Code fertig:** Listener, Basic Auth (`auth.rs`, Sperre nach 5 Fehlversuchen), Host-Liste (`IX_ALLOWED_HOSTS`), Origin-Prüfung für POST; Compose mit `command` und `.env`. Healthcheck per `curl`. Offen: Start auf der NAS, SIGTERM-Handler | 65 Tests grün, lokaler Test mit `curl`: 401/200/400/403/429 |
-| 3 | `Platform::Synology`: Volumes, USB/eSATA, Shared Folders, Pfad-Beschränkung, bekannte Laufwerke, Scans pro Ziel | Tests mit Fixture-`mountinfo`, dann echtes NAS |
+| 3 | **Teil 1 fertig:** `Platform` mit Synology-Erkennung (`IX_HOST_ROOT`), Volumes, USB/SATA, Shared Folders, `ro`-Anzeige, Zeitlimit pro Laufwerk, Pfad-Beschränkung. **Offen:** bekannte Laufwerke merken (`drives.json`), ein Scan pro Ziel (`persist.rs`) | 73 Tests grün (Fixture-`mountinfo`, erfundene Namen), dann echtes NAS |
 | 4 | **Hardlinks:** deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“ | Fixture-Tests, Vergleich mit `du` auf dem Backup-Laufwerk |
 | 5 | Synology-Ordner (`@eaDir`, `#snapshot`, `#recycle`) | Größen gegen DSM-Speicher-Manager prüfen |
 | 6 | i18n Deutsch/Englisch, UI-Feinschliff | manuelle Prüfung im Browser |

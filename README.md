@@ -39,6 +39,33 @@ Was das Ausgangsprojekt schon kann und hier erhalten bleibt:
 
 Noch nicht verfügbar. Geplant ist ein Projekt im Container Manager, das aus diesem Repository baut. Der Ablauf steht in [`PLAN.md`](PLAN.md), Abschnitt „Container und Build“. Die fertige Anleitung kommt, sobald der erste lauffähige Stand vorliegt.
 
+### Aktuellen Stand per `rsync` auf die NAS kopieren
+
+Der Container wird auf der NAS gebaut, die Quellen liegen dort unter `/volume1/docker/inventoryx` (siehe [`docker-compose.yml`](docker-compose.yml)).
+
+Einmalig in DSM einrichten:
+
+1. **SSH einschalten:** Systemsteuerung → Terminal & SNMP → Terminal → „SSH-Dienst aktivieren“ (Port 22). Per SSH dürfen sich nur Mitglieder der Gruppe `administrators` anmelden.
+2. **rsync-Dienst einschalten:** Systemsteuerung → Dateidienste → Reiter „rsync“ → „rsync-Dienst aktivieren“. Ohne ihn bricht `rsync` über SSH mit „Permission denied, please try again“ ab, obwohl die Anmeldung klappt. Die Ursache steht nur auf der NAS: `rsync service is no running` (Code 43).
+3. Der Benutzer braucht Schreibrechte auf `/volume1/docker/inventoryx`.
+
+Die Anmeldung geht mit dem DSM-Passwort des Benutzers. Ein SSH-Schlüssel ist nicht nötig.
+
+`<benutzer>` und `<nas>` (Name oder IP) durch die eigenen Werte ersetzen. Im Repository-Ordner ausführen:
+
+```sh
+rsync -avR --delete --exclude .DS_Store \
+  Cargo.toml Cargo.lock Dockerfile docker-compose.yml .dockerignore LICENSE src web \
+  <benutzer>@<nas>:/volume1/docker/inventoryx/
+```
+
+- Es wird nur übertragen, was der Build braucht (nicht `target/`, `.git/`, `testdata/`). Wiederholte Läufe senden nur Änderungen.
+- `-R` behält die Ordnerstruktur, `--delete` entfernt auf der NAS Dateien in `src/` und `web/`, die es lokal nicht mehr gibt. Andere Dateien im Zielordner (`.env`, `data/`) bleiben unberührt, weil sie nicht in der Quellliste stehen.
+- Mit `-n` (Trockenlauf) zeigt der Befehl vorher an, was sich ändern würde.
+- Beim ersten Mal den Ordner anlegen: `ssh <benutzer>@<nas> 'mkdir -p /volume1/docker/inventoryx/data'`.
+- Die `.env` mit `IX_USER` und `IX_PASSWORD` wird **nicht** mitkopiert. Einmalig aus der Vorlage anlegen: `rsync .env.example <benutzer>@<nas>:/volume1/docker/inventoryx/.env`, dann auf der NAS die Werte eintragen.
+- Danach im Container Manager das Projekt neu bauen und starten (Aktion → Erstellen bzw. Neu erstellen). Der Build führt `cargo test` aus und schlägt bei einem Fehler fehl.
+
 ## Entwicklung
 
 Voraussetzung ist Rust (`rustup`). Auf macOS:

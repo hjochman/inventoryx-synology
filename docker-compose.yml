@@ -28,6 +28,8 @@ services:
       IX_USER: ${IX_USER:?IX_USER fehlt in der .env}
       IX_PASSWORD: ${IX_PASSWORD:?IX_PASSWORD fehlt in der .env}
       IX_ALLOWED_HOSTS: ${IX_ALLOWED_HOSTS:-}
+      # Hier hängen die Volumes und Laufwerke der NAS (siehe volumes). Schaltet die Synology-Erkennung ein.
+      IX_HOST_ROOT: /host
     # Prüft über die Anmeldung, dass der Server antwortet. Der Host-Header 127.0.0.1 ist
     # immer erlaubt, auch mit IX_ALLOWED_HOSTS. Bei Fehlversuchen von außen (Sperre, 429)
     # kann der Container kurz als „unhealthy“ gelten, er wird deswegen nicht neu gestartet.
