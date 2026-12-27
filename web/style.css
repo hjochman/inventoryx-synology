@@ -69,11 +69,15 @@ body {
 .del-name { font-weight: 600; font-size: 14px; margin: 0 0 6px; overflow-wrap: anywhere; }
 .del-paths { margin: 0 0 10px; padding: 8px 10px; list-style: none; background: var(--panel-2); border-radius: 6px; max-height: 110px; overflow: auto; overflow-wrap: anywhere; }
 .del-warn { color: var(--error); font-weight: 600; }
-#del-typed label { display: block; margin-bottom: 4px; font-weight: 600; }
-#del-typed input { width: 100%; font-size: 15px; letter-spacing: 0.08em; }
+#del-confirm label:not(.check), #en-form label:not(.check) { display: block; margin: 10px 0 4px; font-weight: 600; }
+#del-confirm input[type="text"], #del-confirm input[type="password"], #en-form input[type="text"], #en-form input[type="password"] { width: 100%; }
+#del-confirm .check, #en-form .check { margin-top: 10px; }
+.del-confirm-path { margin: 0 0 6px; padding: 6px 8px; background: var(--panel-2); border-radius: 6px; overflow-wrap: anywhere; user-select: all; }
+.del-banner { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 5px 10px; background: var(--error); color: #fff; font-weight: 600; }
+.badge { display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid var(--line); border-radius: 9px; font-family: inherit; font-size: 11px; color: var(--muted); }
 .dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .btn.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
-input[type="text"], input[type="search"] {
+input[type="text"], input[type="search"], input[type="password"] {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 8px; min-width: 0;
 }

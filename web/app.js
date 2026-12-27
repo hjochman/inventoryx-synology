@@ -41,7 +41,7 @@ async function api(path, params, body) {
   if (path === 'treemap' && res.ok) return res.arrayBuffer();
   let data = null;
   try { data = await res.json(); } catch { /* not JSON */ }
-  if (!res.ok) throw new Error((data && data.error) || t('err.http', { status: res.status }));
+  if (!res.ok) throw new Error((data && (data.error || data.reason)) || t('err.http', { status: res.status }));
   // A refused request can come back as an empty page; never mistake that for success.
   if (data == null) throw new Error(t('err.refused'));
   return data;
@@ -200,7 +200,10 @@ async function poll(now) {
   try {
     const st = await api('status');
     S.status = st;
+    S.delUntil = Date.now() + (st.delete_remaining || 0) * 1000;
     await applyStatus(st);
+    updateDeleteState();
+    updateButtons();
     if (st.state === 'scanning') delay = 400;
   } catch (e) {
     // Nothing else is on screen yet when the very first request fails.
@@ -366,7 +369,7 @@ function updateButtons() {
   $('tb-zoom-in').disabled = !zoomTarget();
   $('tb-parent').disabled = !sel || sel.id === 0;
   $('tb-copy').disabled = !sel;
-  $('tb-delete').hidden = !(S.status && S.status.can_delete);
+  $('tb-delete').hidden = !deleteActive();
   $('tb-delete').disabled = !sel || sel.id === 0;
   // The disk counts a file once, so free and other space only fit the view that does too.
   $('opt-free').disabled = $('opt-other').disabled = !S.scan || !S.scan.fs_total || S.links;
@@ -485,18 +488,96 @@ async function showMenu(x, y, id, from) {
 
 // ---------- deleting ----------
 
-let delArm = null;
-
 let delBusy = false;
 
+/// Deleting is switched on at the server and its window has not run out.
+function deleteActive() {
+  const st = S.status;
+  return !!(st && st.can_delete && st.delete_active && S.delUntil > Date.now());
+}
+
+function fmtRemaining(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/// Shows the enable button or the banner with the time left; runs on every status and every second.
+function updateDeleteState() {
+  const can = !!(S.status && S.status.can_delete), active = deleteActive();
+  $('tb-delete-enable').hidden = !can || active;
+  $('del-banner').hidden = !active;
+  $('tb-delete').hidden = !active;
+  if (active) {
+    $('del-banner-text').textContent = t('en.active', { time: fmtRemaining(S.delUntil - Date.now()) });
+  } else {
+    // The window closed (or was never open): nothing to confirm any more, unless a delete is running.
+    if ($('en-dialog').open && !can) $('en-dialog').close();
+    if (!$('del-cancel').disabled) closeDeleteDialog();
+  }
+}
+
 function closeDeleteDialog() {
-  clearTimeout(delArm);
   if ($('del-dialog').open) $('del-dialog').close();
 }
 
+function openEnableDialog() {
+  const dlg = $('en-dialog');
+  if (dlg.open || !S.status || !S.status.can_delete) return;
+  const list = $('en-roots'), hints = $('en-drive-list');
+  list.textContent = '';
+  hints.textContent = '';
+  for (const r of S.status.delete_roots) {
+    const li = document.createElement('li');
+    li.textContent = r.name;
+    if (r.read_only) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = t('en.readOnly');
+      li.append(' ', badge);
+    } else {
+      const opt = document.createElement('option');
+      opt.value = r.name;
+      hints.appendChild(opt);
+    }
+    list.appendChild(li);
+  }
+  $('en-password').value = '';
+  $('en-drive').value = '';
+  $('en-understood').checked = false;
+  $('en-error').hidden = true;
+  $('en-go').disabled = true;
+  dlg.showModal();
+  $('en-password').focus();
+}
+
+function enableReady() {
+  $('en-go').disabled = !($('en-password').value && $('en-drive').value && $('en-understood').checked);
+}
+
+async function submitEnable(e) {
+  e.preventDefault();
+  const go = $('en-go');
+  go.disabled = true;
+  try {
+    await api('delete-enable', null, { password: $('en-password').value, understood: $('en-understood').checked, drive: $('en-drive').value });
+    $('en-password').value = '';
+    $('en-dialog').close();
+    await poll(true);
+  } catch (err) {
+    $('en-error').textContent = err.message;
+    $('en-error').hidden = false;
+    enableReady();
+  }
+}
+
+async function disableDeleting() {
+  try { await api('delete-disable', null, {}); } catch (e) { startError(e.message); }
+  await poll(true);
+}
+
 async function askDelete() {
-  const dlg = $('del-dialog'), go = $('del-go'), input = $('del-input');
-  if (!S.sel || !S.scan || dlg.open || delBusy) return;
+  const dlg = $('del-dialog'), go = $('del-go'), input = $('del-input'), pw = $('del-password'), recycle = $('del-recycle');
+  if (!S.sel || !S.scan || dlg.open || delBusy || !deleteActive()) return;
   // Fixed now: the dialog is about this item in this scan, whatever happens meanwhile.
   const id = S.sel.node.id, scanId = S.scan.id;
   delBusy = true;
@@ -506,7 +587,6 @@ async function askDelete() {
   finally { delBusy = false; }
   if (!S.scan || S.scan.id !== scanId) return;
 
-  clearTimeout(delArm);
   $('del-error').hidden = true;
   $('del-name').textContent = check.name;
   const list = $('del-paths');
@@ -517,6 +597,8 @@ async function askDelete() {
     list.appendChild(li);
   }
   input.value = '';
+  pw.value = '';
+  recycle.checked = false;
   go.disabled = true;
 
   if (!check.allowed) {
@@ -524,7 +606,7 @@ async function askDelete() {
     $('del-size').textContent = check.reason;
     $('del-frees').hidden = true;
     $('del-warn').hidden = true;
-    $('del-typed').hidden = true;
+    $('del-confirm').hidden = true;
     go.hidden = true;
     $('del-cancel').textContent = t('del.close');
   } else {
@@ -539,18 +621,20 @@ async function askDelete() {
     frees.textContent = t(check.frees_less ? 'del.freesLess' : 'del.frees', { size: fmtSize(check.frees) });
     $('del-warn').hidden = false;
     $('del-warn').textContent = t('del.warn') + (S.scan && S.scan.zfs ? t('del.warnZfs') : '');
-    $('del-typed').hidden = !check.typed;
-    $('del-typed-reason').textContent = check.typed_reason || '';
+    // The button only becomes live once the full path is typed exactly (and the password, if asked).
+    $('del-confirm').hidden = false;
+    $('del-path').textContent = check.path;
+    $('del-pw').hidden = !check.needs_password;
+    $('del-recycle-row').hidden = !check.recycle_available;
     go.hidden = false;
     $('del-cancel').textContent = t('del.cancel');
-    // Without typing, the button only becomes live after a pause, so a stray
-    // double-click on the toolbar cannot carry through.
-    if (!check.typed) delArm = setTimeout(() => { go.disabled = false; }, 1500);
   }
-  input.oninput = () => { go.disabled = input.value !== 'DELETE'; };
+  input.oninput = pw.oninput = () => {
+    go.disabled = input.value !== check.path || (check.needs_password && !pw.value);
+  };
   go.onclick = async () => {
     go.disabled = true;
-    input.disabled = true;
+    input.disabled = pw.disabled = recycle.disabled = true;
     $('del-cancel').disabled = true;
     const fail = message => {
       $('del-error').textContent = message;
@@ -560,8 +644,9 @@ async function askDelete() {
       go.hidden = true;
     };
     try {
-      await api('delete', null, { scan: scanId, node: id, token: check.token,
-                                  confirm: check.typed ? input.value : '' });
+      await api('delete', null, { scan: scanId, node: id, token: check.token, confirm_path: input.value,
+                                  password: check.needs_password ? pw.value : undefined,
+                                  recycle: check.recycle_available && recycle.checked });
       // The removal runs on the server; watch it until it ends.
       for (;;) {
         const st = await api('status');
@@ -579,7 +664,7 @@ async function askDelete() {
       fail(e.message);
     }
   };
-  input.disabled = false;
+  input.disabled = pw.disabled = recycle.disabled = false;
   $('del-cancel').disabled = false;
   dlg.showModal();
   // Cancel has the focus, so Enter or Space never deletes.
@@ -762,10 +847,15 @@ function init() {
     if (S.sel) copyText(S.sel.path).then(() => flash($('tb-copy'), t('tb.copied')));
   });
   $('tb-delete').addEventListener('click', askDelete);
+  $('tb-delete-enable').addEventListener('click', openEnableDialog);
+  $('del-banner-off').addEventListener('click', disableDeleting);
+  $('en-cancel').addEventListener('click', () => $('en-dialog').close());
+  $('en-form').addEventListener('submit', submitEnable);
+  for (const id of ['en-password', 'en-drive', 'en-understood']) $(id).addEventListener('input', enableReady);
+  setInterval(updateDeleteState, 1000);
   $('del-cancel').addEventListener('click', closeDeleteDialog);
   // Escape must not dismiss the dialog while a delete is under way.
   $('del-dialog').addEventListener('cancel', e => { if ($('del-cancel').disabled) e.preventDefault(); });
-  $('del-dialog').addEventListener('close', () => clearTimeout(delArm));
   $('scan-cancel').addEventListener('click', () => api('cancel', null, {}).then(() => poll(true)));
   $('path-form').addEventListener('submit', e => {
     e.preventDefault();

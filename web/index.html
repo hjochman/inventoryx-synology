@@ -59,6 +59,7 @@
     <span class="sep"></span>
     <button id="tb-refresh" class="btn" data-i18n="tb.refresh" data-i18n-title="tb.refresh.tip">Refresh</button>
     <button id="tb-copy" class="btn" data-i18n="tb.copy" data-i18n-title="tb.copy.tip">Copy Path</button>
+    <button id="tb-delete-enable" class="btn danger" data-i18n="tb.deleteEnable" data-i18n-title="tb.deleteEnable.tip" hidden>Enable deleting…</button>
     <button id="tb-delete" class="btn danger" data-i18n="tb.delete" data-i18n-title="tb.delete.tip" hidden>Delete…</button>
     <span class="sep"></span>
     <label class="check" data-i18n-title="tb.physical.tip"><input id="opt-physical" type="checkbox"> <span data-i18n="tb.physical">Size on disk</span></label>
@@ -73,6 +74,10 @@
     <button id="tb-inspector" class="btn" data-i18n="tb.inspector" data-i18n-title="tb.inspector.tip">Inspector</button>
     <button class="btn small lang-btn"></button>
   </header>
+  <div id="del-banner" class="del-banner" hidden>
+    <span id="del-banner-text"></span>
+    <button id="del-banner-off" class="btn small" data-i18n="en.off">Disable</button>
+  </div>
   <nav id="crumbs" class="crumbs"></nav>
   <p id="notice" class="notice" hidden></p>
   <main class="panes">
@@ -102,6 +107,25 @@
 
 <div id="ctx" class="ctx" role="menu" hidden></div>
 
+<dialog id="en-dialog" class="dialog">
+  <h2 data-i18n="en.title">Enable deleting</h2>
+  <p class="del-warn" data-i18n="en.warn">Deleting is permanent. Files are gone for good unless you choose the recycle bin. Deleting stays on for 30 minutes, then switches itself off.</p>
+  <ul id="en-roots" class="del-paths path"></ul>
+  <form id="en-form" autocomplete="off">
+    <label for="en-password" data-i18n="en.password">Your password</label>
+    <input id="en-password" type="password" autocomplete="off">
+    <label for="en-drive" data-i18n="en.drive">Type the name of the drive you want to delete from</label>
+    <input id="en-drive" type="text" list="en-drive-list" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <datalist id="en-drive-list"></datalist>
+    <label class="check"><input id="en-understood" type="checkbox"> <span data-i18n="en.understood">I know deleting is permanent</span></label>
+    <p id="en-error" class="error" hidden></p>
+    <div class="dialog-buttons">
+      <button id="en-cancel" class="btn" type="button" data-i18n="del.cancel">Cancel</button>
+      <button id="en-go" class="btn danger solid" type="submit" data-i18n="en.go" disabled>Enable deleting</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="del-dialog" class="dialog">
   <h2 id="del-title" data-i18n="del.title">Delete permanently?</h2>
   <p id="del-name" class="del-name"></p>
@@ -109,10 +133,15 @@
   <p id="del-size"></p>
   <p id="del-frees" hidden></p>
   <p id="del-warn" class="del-warn" data-i18n="del.warn">This will be gone for good and cannot be undone.</p>
-  <div id="del-typed" hidden>
-    <p id="del-typed-reason"></p>
-    <label for="del-input" data-i18n="del.type">Type DELETE to confirm</label>
+  <div id="del-confirm" hidden>
+    <label for="del-input" data-i18n="del.typePath">Type the full path to confirm</label>
+    <p id="del-path" class="path del-confirm-path"></p>
     <input id="del-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div id="del-pw" hidden>
+      <label for="del-password" data-i18n="del.password">This needs your password</label>
+      <input id="del-password" type="password" autocomplete="off">
+    </div>
+    <label id="del-recycle-row" class="check" hidden><input id="del-recycle" type="checkbox"> <span data-i18n="del.recycle">Move to the recycle bin (#recycle) instead</span></label>
   </div>
   <p id="del-error" class="error" hidden></p>
   <div class="dialog-buttons">

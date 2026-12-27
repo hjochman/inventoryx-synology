@@ -3,8 +3,9 @@
 #
 #   Stufe 1 (ubi9/ubi):        Rust-Toolchain aus den UBI-Repos (rust-toolset), `cargo test`,
 #                              Release-Build. Schlägt ein Test fehl, schlägt der Build fehl.
-#   Stufe 2 (ubi9/ubi):        Laufzeit mit Shell und `curl` für den Healthcheck der Compose-Datei.
-#                              (ubi9/ubi-micro wäre kleiner, hat aber weder Shell noch `curl`.)
+#   Stufe 2 (ubi9/ubi):        Laufzeit mit Shell. Der Healthcheck der Compose-Datei ist das
+#                              Binary selbst (`inventoryx health`).
+#                              (ubi9/ubi-micro wäre kleiner, hat aber keine Shell.)
 #
 # Warum UBI 9 und nicht 10: UBI 10 setzt als CPU-Basis x86-64-v3 voraus, UBI 9 nur v2.
 # Das ist die sicherere Wahl für ein NAS mit älterem Kernel und wechselnder Hardware.
@@ -40,8 +41,6 @@ RUN mkdir -p /rootfs/usr/lib64 /rootfs/usr/local/bin /rootfs/data \
  && cp target/release/inventoryx /rootfs/usr/local/bin/
 
 FROM registry.access.redhat.com/ubi9/ubi
-# Der Healthcheck braucht `curl`; fehlt es, soll der Build scheitern und nicht erst der Container.
-RUN curl --version
 LABEL name="inventoryx-synology" \
       summary="Disk usage treemap for Synology NAS" \
       description="Web interface in the style of Disk Inventory X. Based on InventoryX by DanITman." \

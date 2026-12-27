@@ -26,8 +26,6 @@ pub struct Platform {
     /// `/mnt` on Unraid; None elsewhere.
     pub unraid_mnt: Option<PathBuf>,
     pub pools_cfg: PathBuf,
-    /// `/boot/config` on Unraid: Docker, VM and plugin settings.
-    pub boot_config: PathBuf,
     /// Set when running in the Synology container.
     pub synology: Option<Synology>,
 }
@@ -38,6 +36,18 @@ pub struct Synology {
     pub host_root: PathBuf,
     /// The kernel's mount table of this container.
     pub mountinfo: PathBuf,
+    /// `IX_DELETE_ROOTS`: the folders deleting is allowed in, as written (absolute, no `..`).
+    /// Empty: deleting is not set up. They are resolved when used, see `delete_roots`.
+    pub delete_roots: Vec<Vec<u8>>,
+}
+
+/// A folder deleting is allowed in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteRoot {
+    /// The real path in the container.
+    pub path: Vec<u8>,
+    /// The NAS path the page shows and asks to be typed, without the host root.
+    pub name: String,
 }
 
 /// One line of the mount table.
@@ -115,22 +125,6 @@ fn synology_shares(volume: &Path) -> Vec<String> {
 /// the HFS+ driver of DSM can) must not hang the page.
 const DRIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The plugin's settings that matter for deleting.
-#[derive(Debug, PartialEq)]
-pub struct DeleteSettings {
-    pub enabled: bool,
-    pub typed_bytes: u64,
-    pub allow_protected: bool,
-}
-
-/// Reads `KEY="value"` lines, as Unraid writes its .cfg files.
-pub fn parse_cfg(text: &str) -> std::collections::HashMap<String, String> {
-    text.lines().filter_map(|l| {
-        let (k, v) = l.trim().split_once('=')?;
-        Some((k.trim().to_string(), v.trim().trim_matches('"').to_string()))
-    }).collect()
-}
-
 fn bytes(p: &Path) -> Vec<u8> { p.as_os_str().as_bytes().to_vec() }
 
 fn subdirs(p: &Path) -> Vec<String> {
@@ -148,11 +142,11 @@ impl Platform {
         let unraid = Path::new("/var/local/emhttp").is_dir() && Path::new("/boot/config").is_dir();
         let synology = std::env::var("IX_HOST_ROOT").ok()
             .map(|v| v.trim_end_matches('/').to_string()).filter(|v| v.starts_with('/'))
-            .map(|v| Synology { host_root: PathBuf::from(v), mountinfo: PathBuf::from("/proc/self/mountinfo") });
+            .map(|v| Synology { host_root: PathBuf::from(v), mountinfo: PathBuf::from("/proc/self/mountinfo"),
+                                delete_roots: Vec::new() });
         Platform {
             unraid_mnt: unraid.then(|| PathBuf::from("/mnt")),
             pools_cfg: PathBuf::from("/boot/config/pools"),
-            boot_config: PathBuf::from("/boot/config"),
             synology,
         }
     }
@@ -286,76 +280,34 @@ impl Platform {
         all
     }
 
-    fn cfg(&self, relative: &str) -> std::collections::HashMap<String, String> {
-        parse_cfg(&std::fs::read_to_string(self.boot_config.join(relative)).unwrap_or_default())
+    /// The folders deleting is allowed in, resolved now (links and `..` gone). One that does
+    /// not exist, or lies outside the host root, is left out. Empty where deleting is not set up.
+    pub fn delete_roots(&self) -> Vec<DeleteRoot> {
+        let Some(syn) = &self.synology else { return Vec::new() };
+        let Ok(host) = std::fs::canonicalize(&syn.host_root) else { return Vec::new() };
+        let host = bytes(&host);
+        let mut out: Vec<DeleteRoot> = syn.delete_roots.iter()
+            .filter_map(|r| std::fs::canonicalize(Path::new(std::ffi::OsStr::from_bytes(r))).ok())
+            .filter_map(|real| {
+                let path = bytes(&real);
+                let name = String::from_utf8_lossy(path.strip_prefix(host.as_slice())?).into_owned();
+                (name.starts_with('/')).then_some(DeleteRoot { path, name })
+            }).collect();
+        out.dedup_by(|a, b| a.path == b.path);
+        out
     }
 
-    /// Deleting is off unless this is Unraid and the owner turned it on in the settings.
-    /// Anything unreadable or odd in the settings means the safer choice.
-    pub fn delete_settings(&self) -> DeleteSettings {
-        let cfg = self.cfg("plugins/inventoryx/inventoryx.cfg");
-        let gb = cfg.get("TYPED_DELETE_GB").and_then(|v| v.parse::<u64>().ok()).unwrap_or(10);
-        DeleteSettings {
-            enabled: self.is_unraid() && cfg.get("DELETE_ENABLED").map(String::as_str) == Some("yes"),
-            // Capped, so a huge number cannot switch the rule off.
-            typed_bytes: gb.min(1000).saturating_mul(1_000_000_000),
-            allow_protected: cfg.get("ALLOW_PROTECTED").map(String::as_str) == Some("yes"),
-        }
-    }
-
-    /// The Docker and VM images, as configured in Unraid, with their labels.
-    pub fn protected_paths(&self) -> Vec<(String, Vec<u8>)> {
-        let mut out = Vec::new();
-        let docker = self.cfg("docker.cfg");
-        // In folder mode this setting names the folder; it is protected the same way.
-        out.push(("Docker image".to_string(),
-                  docker.get("DOCKER_IMAGE_FILE").cloned().unwrap_or_else(|| "/mnt/user/system/docker/docker.img".into())));
-        let vm = self.cfg("domain.cfg");
-        out.push(("VM image".to_string(),
-                  vm.get("IMAGE_FILE").cloned().unwrap_or_else(|| "/mnt/user/system/libvirt/libvirt.img".into())));
-        out.into_iter().map(|(l, p)| (l, p.trim_end_matches('/').as_bytes().to_vec())).collect()
-    }
-
-    /// Everything the delete rules need to know about this server. None off Unraid.
+    /// Everything the delete rules need to know about this server. None where deleting is not set up.
     pub fn delete_facts(&self) -> Option<crate::guard::Facts> {
-        let mnt_path = self.unraid_mnt.as_ref()?;
-        let mnt = bytes(mnt_path);
-        let mount_points = if self.is_real() {
-            crate::scan::mount_points()
-        } else {
-            self.pretend_mounts(mnt_path)
-        };
-        let settings = self.delete_settings();
-        let mut protected = Vec::new();
-        for (label, path) in self.protected_paths() {
-            // Unraid's settings say /mnt/...; a pretend server in tests lives elsewhere.
-            let path = match path.strip_prefix(b"/mnt") {
-                Some(rest) if !self.is_real() => [mnt.as_slice(), rest].concat(),
-                _ => path,
-            };
-            for p in crate::guard::expand_user_path(&mnt, &path, &mount_points) {
-                protected.push((label.clone(), p));
-            }
-        }
+        let syn = self.synology.as_ref()?;
+        let roots: Vec<Vec<u8>> = self.delete_roots().into_iter().map(|r| r.path).collect();
+        if roots.is_empty() { return None; }
+        let table = std::fs::read(&syn.mountinfo).unwrap_or_default();
         Some(crate::guard::Facts {
-            mnt, mount_points, protected,
-            typed_bytes: settings.typed_bytes, allow_protected: settings.allow_protected,
+            host_root: bytes(&std::fs::canonicalize(&syn.host_root).ok()?),
+            roots,
+            mount_points: parse_mounts(&table).into_iter().map(|m| m.point).collect(),
         })
-    }
-
-    /// Stand-in mount table for a pretend server in tests. A real server always uses the
-    /// kernel's table; without one, nothing can be deleted.
-    fn pretend_mounts(&self, _mnt: &Path) -> Vec<Vec<u8>> {
-        #[cfg(test)]
-        {
-            let mut v = vec![b"/".to_vec(), bytes(_mnt)];
-            for name in self.volumes(_mnt).into_iter().chain(["user".to_string(), "user0".to_string()]) {
-                v.push(bytes(&_mnt.join(name)));
-            }
-            return v;
-        }
-        #[cfg(not(test))]
-        Vec::new()
     }
 
     /// Where the saved scan goes when left on automatic: an `inventoryx` folder inside the
@@ -494,7 +446,7 @@ mod tests {
         write(&mnt.join("user/Media/a.mkv"), 10);
         write(&root.join("pools/cache.cfg"), 1);
         std::fs::create_dir_all(mnt.join("disks")).unwrap();
-        (Platform { unraid_mnt: Some(mnt.clone()), pools_cfg: root.join("pools"), boot_config: root.join("config"), synology: None }, mnt)
+        (Platform { unraid_mnt: Some(mnt.clone()), pools_cfg: root.join("pools"), synology: None }, mnt)
     }
 
     #[test]
@@ -503,38 +455,6 @@ mod tests {
         let ids: Vec<String> = p.targets().into_iter().map(|t| t.id).collect();
         assert_eq!(ids, ["server", "array", "disk:disk1", "disk:disk2", "disk:disk10", "pool:cache",
                          "share:Media", "share:appdata", "share:media"]);
-    }
-
-    #[test]
-    fn delete_settings_default_to_off_and_safe() {
-        let (p, _) = fake();
-        assert_eq!(p.delete_settings(), DeleteSettings { enabled: false, typed_bytes: 10_000_000_000, allow_protected: false });
-        write(&p.boot_config.join("plugins/inventoryx/placeholder"), 1);
-        std::fs::write(p.boot_config.join("plugins/inventoryx/inventoryx.cfg"),
-            "TYPED_DELETE_GB=\"25\"\nALLOW_PROTECTED=\"yes\"\nDELETE_ENABLED=\"yes\"\n").unwrap();
-        assert_eq!(p.delete_settings(), DeleteSettings { enabled: true, typed_bytes: 25_000_000_000, allow_protected: true });
-        std::fs::write(p.boot_config.join("plugins/inventoryx/inventoryx.cfg"), "TYPED_DELETE_GB=\"999999999\"\n").unwrap();
-        assert_eq!(p.delete_settings().typed_bytes, 1_000_000_000_000);
-        std::fs::write(p.boot_config.join("plugins/inventoryx/inventoryx.cfg"),
-            "TYPED_DELETE_GB=\"lots\"\nALLOW_PROTECTED=\"true\"\nDELETE_ENABLED=\"YES\"\n").unwrap();
-        assert_eq!(p.delete_settings(), DeleteSettings { enabled: false, typed_bytes: 10_000_000_000, allow_protected: false });
-        // never on a machine that is not Unraid, whatever a file says
-        let other = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: p.boot_config.clone(), synology: None };
-        std::fs::write(p.boot_config.join("plugins/inventoryx/inventoryx.cfg"), "DELETE_ENABLED=\"yes\"\n").unwrap();
-        assert!(!other.delete_settings().enabled);
-    }
-
-    #[test]
-    fn protected_paths_come_from_unraid_settings() {
-        let (p, _) = fake();
-        let labels: Vec<(String, String)> = p.protected_paths().into_iter()
-            .map(|(l, path)| (l, String::from_utf8(path).unwrap())).collect();
-        assert_eq!(labels, [("Docker image".to_string(), "/mnt/user/system/docker/docker.img".to_string()),
-                            ("VM image".to_string(), "/mnt/user/system/libvirt/libvirt.img".to_string())]);
-        write(&p.boot_config.join("docker.cfg"), 0);
-        std::fs::write(p.boot_config.join("docker.cfg"),
-            "DOCKER_ENABLED=\"yes\"\nDOCKER_IMAGE_FILE=\"/mnt/cache/docker-data/\"\n").unwrap();
-        assert_eq!(p.protected_paths()[0].1, b"/mnt/cache/docker-data".to_vec());
     }
 
     #[test]
@@ -555,7 +475,7 @@ mod tests {
         assert!(p.spec_for("disk:user").is_none());
         assert!(p.spec_for("path:relative").is_none());
         assert_eq!(p.default_index_dir(), Some(mnt.join("cache/appdata/inventoryx")));
-        let none = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None };
+        let none = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None };
         assert_eq!(none.default_index_dir(), None);
         assert_eq!(p.spec_for("path:/tmp/").unwrap().display_root, b"/tmp".to_vec());
     }
@@ -589,8 +509,8 @@ mod synology_tests {
              36 1 0:5 / {h}/proc rw - proc proc rw\n");
         let mountinfo = root.join("mountinfo");
         std::fs::write(&mountinfo, table).unwrap();
-        let syn = Synology { host_root: host.clone(), mountinfo };
-        (Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(),
+        let syn = Synology { host_root: host.clone(), mountinfo, delete_roots: Vec::new() };
+        (Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
                     synology: Some(syn) }, host)
     }
 
@@ -631,7 +551,7 @@ mod synology_tests {
         assert_eq!(t[3].detail, "ext4, /dev/usb1p1, read-only");
         assert_eq!((t[0].group, t[1].group, t[4].group), ("Volumes", "External drives", "Shared folders"));
         assert!(t[0].total > 0 && t[1].total > 0);
-        assert!(p.is_synology() && !p.is_unraid() && p.delete_facts().is_none() && !p.delete_settings().enabled);
+        assert!(p.is_synology() && !p.is_unraid() && p.delete_facts().is_none() && p.delete_roots().is_empty());
     }
 
     #[test]
@@ -684,6 +604,33 @@ mod synology_tests {
                    "path:/volume1/photo/out", "path:/volume1/nope", "path:/etc", "path:/volume1/photo/../../other"] {
             assert!(p.spec_for(id).is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn delete_roots_are_resolved_and_checked_when_used() {
+        let (mut p, host) = nas();
+        let real = std::fs::canonicalize(&host).unwrap();
+        let usb = bytes(&real.join("volumeUSB1/usbshare1-1"));
+        let set = |p: &mut Platform, roots: &[&[u8]]| p.synology.as_mut().unwrap().delete_roots = roots.iter().map(|r| r.to_vec()).collect();
+        // nothing configured: deleting is not set up
+        assert!(p.delete_facts().is_none() && p.delete_roots().is_empty());
+        // a link inside the setting is resolved; one that does not exist, or lies elsewhere, is dropped
+        std::os::unix::fs::symlink(real.join("volumeUSB1/usbshare1-1"), real.join("volume1/photo/to-usb")).unwrap();
+        let through_link = bytes(&real.join("volume1/photo/to-usb"));
+        set(&mut p, &[&through_link, &bytes(&real.join("volumeUSB1/nope")), b"/etc", &bytes(&real)]);
+        let roots = p.delete_roots();
+        assert_eq!(roots, [DeleteRoot { path: usb.clone(), name: "/volumeUSB1/usbshare1-1".into() }]);
+        let f = p.delete_facts().unwrap();
+        assert_eq!((f.host_root, f.roots), (bytes(&real), vec![usb.clone()]));
+        // the mount table comes from the container's own mountinfo
+        assert!(f.mount_points.contains(&bytes(&host.join("volumeUSB1/usbshare1-1"))));
+        assert!(f.mount_points.contains(&bytes(&host.join("volumeSATA1/satashare1-1"))));
+        // not on a machine that is not a Synology, whatever is set
+        let other = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None };
+        assert!(other.delete_facts().is_none() && other.delete_roots().is_empty());
+        // without a mount table the facts have none, so the rules refuse everything
+        std::fs::remove_file(&p.synology.as_ref().unwrap().mountinfo).unwrap();
+        assert!(p.delete_facts().unwrap().mount_points.is_empty());
     }
 
     /// A scan of a share lists only that share, found through the same host root.

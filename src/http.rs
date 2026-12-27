@@ -95,7 +95,8 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
 /// `hosts`: names the server may be reached by (IX_ALLOWED_HOSTS); without them the Host
 /// header is only checked when there is no login.
 pub struct Access {
-    pub auth: Option<Auth>,
+    /// Shared with the delete routes, which ask for the password again.
+    pub auth: Option<Arc<Auth>>,
     pub hosts: Option<Vec<String>>,
     /// The login was switched off on purpose (IX_AUTH=off): any address may be listened on.
     pub auth_off: bool,
@@ -105,7 +106,7 @@ enum HostCheck { Off, Local, List(Vec<String>) }
 
 struct Policy {
     host: HostCheck,
-    auth: Option<Auth>,
+    auth: Option<Arc<Auth>>,
 }
 
 impl Policy {
@@ -124,12 +125,25 @@ impl Policy {
     /// Checks Host, login and (for POST) Origin on the request head, before the body is read.
     fn check(&self, head: &str, method: &str) -> Result<(), Response> {
         let host = header(head, "host");
-        if !self.host_allowed(host) { return Err(bad_request()); }
+        if !self.host_allowed(host) {
+            // Say why: a wrong IX_ALLOWED_HOSTS is the usual cause and is otherwise hard to find.
+            let msg = format!("Host \"{}\" is not allowed. Add its name to IX_ALLOWED_HOSTS, or leave IX_ALLOWED_HOSTS empty.",
+                              host_name(host));
+            crate::log::info(&msg);
+            return Err(Response::error(400, &msg));
+        }
         if let Some(auth) = &self.auth {
             match auth.check(header(head, "authorization")) {
                 Verdict::Allowed => {}
-                Verdict::Denied => return Err(Response::error(401, "Authentication required")),
-                Verdict::Locked => return Err(Response::error(429, "Too many failed logins, try again later")),
+                Verdict::Denied => {
+                    // The first request of a browser has no login yet; only a wrong one is worth a line.
+                    if !header(head, "authorization").is_empty() { crate::log::info("login refused: wrong user or password"); }
+                    return Err(Response::error(401, "Authentication required"));
+                }
+                Verdict::Locked => {
+                    crate::log::info("login locked after repeated failures, request refused");
+                    return Err(Response::error(429, "Too many failed logins, try again later"));
+                }
             }
         }
         // A browser sends Origin on every cross-site POST; it must be this site.
@@ -293,7 +307,7 @@ mod tests {
     fn login_policy(hosts: Option<&[&str]>) -> Policy {
         Policy {
             host: match hosts { Some(l) => HostCheck::List(l.iter().map(|s| s.to_string()).collect()), None => HostCheck::Off },
-            auth: Auth::new(Some("alice".into()), Some("s3cret pw".into())).unwrap(),
+            auth: Auth::new(Some("alice".into()), Some("s3cret pw".into())).unwrap().map(Arc::new),
         }
     }
 

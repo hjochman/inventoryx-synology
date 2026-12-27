@@ -129,14 +129,22 @@ impl Index {
         Some(self.link_by_node[at] as usize)
     }
 
-    /// All links of the inode `id` belongs to, in path order (the first one counts).
+    /// All links of the inode `id` belongs to, in path order (the first one counted when
+    /// the scan ended; after deletions `F_HARDLINK_DUP` says which one counts now).
     /// Empty if `id` is not a hard-linked file.
     pub fn link_group(&self, id: u32) -> &[LinkRec] {
-        let Some(pos) = self.link_pos(id) else { return &[] };
+        match self.link_range(id) {
+            Some(r) => &self.links[r],
+            None => &[],
+        }
+    }
+
+    fn link_range(&self, id: u32) -> Option<Range<usize>> {
+        let pos = self.link_pos(id)?;
         let key = (self.links[pos].dev, self.links[pos].ino);
         let start = self.links.partition_point(|l| (l.dev, l.ino) < key);
         let end = self.links.partition_point(|l| (l.dev, l.ino) <= key);
-        &self.links[start..end]
+        Some(start..end)
     }
 
     /// Space that deleting `id` and everything below it gives back: what counts below it,
@@ -220,13 +228,16 @@ impl Index {
     }
 
     /// Records that `id` (and everything below it) was deleted: it disappears from
-    /// listings and its size and file count come off every folder above it.
+    /// listings and its size and file count come off every folder above it. A hard-linked
+    /// file that counted here but keeps another link elsewhere stays counted, by that link.
     pub fn mark_removed(&mut self, id: u32) {
         if id == ROOT || self.nodes[id as usize].is_removed() { return; }
         let (logical, physical, files, full_logical, full_physical) = {
             let n = &self.nodes[id as usize];
             (n.logical, n.physical, n.files, n.full_logical, n.full_physical)
         };
+        // Space that really comes back: a file with another link outside gives nothing.
+        let freed = self.freed(id).1;
         let mut up = self.nodes[id as usize].parent;
         loop {
             let n = &mut self.nodes[up as usize];
@@ -238,9 +249,15 @@ impl Index {
             if up == ROOT { break; }
             up = n.parent;
         }
+        // Linked files in the removed part, and which of them counted.
+        let (mut linked, mut counted) = (Vec::new(), Vec::new());
         let mut stack = vec![id];
         while let Some(cur) = stack.pop() {
             stack.extend(self.children(cur));
+            if !self.nodes[cur as usize].is_removed() && self.link_pos(cur).is_some() {
+                linked.push(cur);
+                if self.nodes[cur as usize].flags & F_HARDLINK_DUP == 0 { counted.push(cur); }
+            }
             let n = &mut self.nodes[cur as usize];
             n.flags |= F_REMOVED;
             n.logical = 0;
@@ -249,7 +266,37 @@ impl Index {
             n.full_physical = 0;
             n.files = 0;
         }
-        self.fs_free = self.fs_free.saturating_add(physical).min(self.fs_total);
+        // Every deleted link is one link fewer on disk, for those that remain too.
+        for &gone in &linked {
+            let Some(range) = self.link_range(gone) else { continue };
+            for i in range.clone() {
+                self.links[i].nlink = self.links[i].nlink.saturating_sub(1);
+                let n = &mut self.nodes[self.links[i].node as usize];
+                n.nlink = n.nlink.saturating_sub(1);
+            }
+        }
+        // The first remaining link (path order) of each inode that lost its counting link takes over.
+        for &gone in &counted {
+            let heir = self.link_group(gone).iter().map(|l| l.node)
+                .find(|&n| !self.nodes[n as usize].is_removed());
+            let Some(heir) = heir else { continue };
+            let (logical, physical) = {
+                let n = &mut self.nodes[heir as usize];
+                n.flags &= !F_HARDLINK_DUP;
+                n.logical = n.full_logical;
+                n.physical = n.full_physical;
+                (n.logical, n.physical)
+            };
+            let mut up = self.nodes[heir as usize].parent;
+            loop {
+                let n = &mut self.nodes[up as usize];
+                n.logical = n.logical.saturating_add(logical);
+                n.physical = n.physical.saturating_add(physical);
+                if up == ROOT { break; }
+                up = n.parent;
+            }
+        }
+        self.fs_free = self.fs_free.saturating_add(freed).min(self.fs_total);
     }
 
     /// Whether every link points inside the index, so that no lookup can go out of bounds.

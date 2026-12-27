@@ -9,6 +9,9 @@
 // entry it visits; that one `unlinkat` call is the only line in this program that deletes
 // anything. By the owner's standing rule no test calls `remove`: the walk is tested
 // through `survey`, and `remove` is verified by review only.
+//
+// `recycle` is the gentle alternative: it renames the item into the share's `#recycle`
+// folder. It never deletes; tests may run it inside their own fixture folder.
 // GPL-3.0-or-later.
 
 use std::collections::HashSet;
@@ -19,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// One entry met by the walk: `name` inside the folder open as `dirfd`.
 pub struct Visit<'a> {
+    // Only `remove` reads it, and test builds never use that (see `api::default_remover`).
+    #[cfg_attr(test, allow(dead_code))]
     pub dirfd: RawFd,
     pub name: &'a CStr,
     pub stat: &'a libc::stat,
@@ -171,6 +176,8 @@ pub type Remover = fn(&[u8], bool, &HashSet<Vec<u8>>, u64, &AtomicU64) -> io::Re
 /// Callers must already have applied `guard::judge`, checked the confirmation, and run
 /// `survey` to see that the item is what the scan showed. Stops with an error if it meets
 /// more than `max_files` files: more than the user was shown.
+// Test builds use a stub that panics instead (`api::default_remover`), so no test can delete.
+#[cfg_attr(test, allow(dead_code))]
 pub fn remove(path: &[u8], expect_dir: bool, mounts: &HashSet<Vec<u8>>, max_files: u64,
               done: &AtomicU64) -> io::Result<()> {
     let mut files = 0u64;
@@ -188,6 +195,46 @@ pub fn remove(path: &[u8], expect_dir: bool, mounts: &HashSet<Vec<u8>>, max_file
         if !v.is_dir { done.fetch_add(1, Relaxed); }
         Ok(())
     })
+}
+
+/// Moves `path` into the `#recycle` folder of `share` (the folder `path` lies in), keeping
+/// its path inside the share, with a number added to the name if that is taken. Never
+/// follows a link, never leaves the filesystem, never replaces anything. Returns where it went.
+///
+/// The caller must have checked that no folder on the way to `path` is a link.
+pub fn recycle(path: &[u8], share: &[u8]) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let at = |p: &[u8]| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(p));
+    let inside = path.strip_prefix(share).and_then(|r| r.strip_prefix(b"/")).filter(|r| !r.is_empty())
+        .ok_or_else(|| err("this is not inside the share"))?;
+    let bin = [share, b"/#recycle"].concat();
+    let bin_md = std::fs::symlink_metadata(at(&bin)).map_err(|_| err("this share has no recycle bin"))?;
+    if !bin_md.is_dir() { return Err(err("the recycle bin is not a folder")); }
+    let item = std::fs::symlink_metadata(at(path))?;
+    if item.dev() != bin_md.dev() { return Err(err("the recycle bin is on another filesystem")); }
+    let names: Vec<&[u8]> = inside.split(|&b| b == b'/').collect();
+    let (name, folders) = names.split_last().ok_or_else(|| err("not a usable path"))?;
+    let mut dir = bin;
+    for f in folders {
+        dir.push(b'/');
+        dir.extend_from_slice(f);
+        match std::fs::symlink_metadata(at(&dir)) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => return Err(err(&format!("{} in the recycle bin is not a folder", String::from_utf8_lossy(&dir)))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(at(&dir))?,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut dest = [dir.as_slice(), b"/", name].concat();
+    let mut n = 0u32;
+    while std::fs::symlink_metadata(at(&dest)).is_ok() {
+        n += 1;
+        if n > 9999 { return Err(err("too many items of this name in the recycle bin")); }
+        dest = [dir.as_slice(), b"/", name, format!(".{n}").as_bytes()].concat();
+    }
+    std::fs::rename(at(path), at(&dest))?;
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -262,5 +309,63 @@ mod tests {
         let itself: HashSet<Vec<u8>> = [a.clone()].into_iter().collect();
         assert!(survey(&a, true, &itself).is_err());
         assert!(survey(&a, true, &none()).is_ok());
+    }
+
+    #[test]
+    fn recycle_moves_into_the_bin_keeping_the_path_and_never_replaces() {
+        let share = b(&fixture("recycle"));
+        let p = |rel: &str| Path::new(std::ffi::OsStr::from_bytes(&share)).join(rel);
+        write(&p("a/b/f.txt"), 10);
+        write(&p("top.txt"), 20);
+        std::fs::create_dir_all(p("#recycle")).unwrap();
+        let rel = |dest: &[u8]| String::from_utf8_lossy(&dest[share.len() + 1..]).into_owned();
+
+        let dest = recycle(&[share.as_slice(), b"/a/b/f.txt"].concat(), &share).unwrap();
+        assert_eq!(rel(&dest), "#recycle/a/b/f.txt");
+        assert!(!p("a/b/f.txt").exists() && p("#recycle/a/b/f.txt").exists());
+        // the same name again does not replace the one in the bin
+        write(&p("a/b/f.txt"), 30);
+        let dest = recycle(&[share.as_slice(), b"/a/b/f.txt"].concat(), &share).unwrap();
+        assert_eq!(rel(&dest), "#recycle/a/b/f.txt.1");
+        write(&p("a/b/f.txt"), 40);
+        assert_eq!(rel(&recycle(&[share.as_slice(), b"/a/b/f.txt"].concat(), &share).unwrap()), "#recycle/a/b/f.txt.2");
+        assert_eq!(std::fs::metadata(p("#recycle/a/b/f.txt")).unwrap().len(), 10, "the first one is untouched");
+        // a whole folder moves in one piece
+        assert_eq!(rel(&recycle(&[share.as_slice(), b"/a"].concat(), &share).unwrap()), "#recycle/a.1");
+        assert!(p("#recycle/a.1/b").is_dir() && !p("a").exists());
+        assert_eq!(rel(&recycle(&[share.as_slice(), b"/top.txt"].concat(), &share).unwrap()), "#recycle/top.txt");
+    }
+
+    #[test]
+    fn recycle_refuses_without_a_bin_with_a_bin_that_is_a_link_or_outside_the_share() {
+        let share = b(&fixture("recycle-refuse"));
+        let p = |rel: &str| Path::new(std::ffi::OsStr::from_bytes(&share)).join(rel);
+        write(&p("f"), 1);
+        let f = [share.as_slice(), b"/f"].concat();
+        // no #recycle
+        assert!(recycle(&f, &share).unwrap_err().to_string().contains("no recycle bin"));
+        // #recycle is a link to somewhere else: nothing is moved through it
+        let elsewhere = fixture("recycle-elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, p("#recycle")).unwrap();
+        assert!(recycle(&f, &share).is_err());
+        assert!(p("f").exists() && std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // a link inside the bin where a folder is needed
+        let share2 = b(&fixture("recycle-refuse2"));
+        let q = |rel: &str| Path::new(std::ffi::OsStr::from_bytes(&share2)).join(rel);
+        write(&q("d/f"), 1);
+        std::fs::create_dir_all(q("#recycle")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, q("#recycle/d")).unwrap();
+        assert!(recycle(&[share2.as_slice(), b"/d/f"].concat(), &share2).is_err());
+        assert!(q("d/f").exists() && std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // the share itself, something outside it, the bin itself
+        assert!(recycle(&share2, &share2).is_err());
+        assert!(recycle(&f, &share2).is_err());
+        assert!(recycle(b"relative", &share2).is_err());
+        // a link is moved as a link, not what it points to
+        write(&elsewhere.join("precious"), 5);
+        std::os::unix::fs::symlink(&elsewhere, q("link")).unwrap();
+        let dest = recycle(&[share2.as_slice(), b"/link"].concat(), &share2).unwrap();
+        assert!(std::fs::symlink_metadata(Path::new(std::ffi::OsStr::from_bytes(&dest))).unwrap().file_type().is_symlink());
+        assert!(elsewhere.join("precious").exists());
     }
 }

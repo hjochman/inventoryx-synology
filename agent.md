@@ -8,7 +8,7 @@ Web-Oberfläche im Stil von Disk Inventory X, die als Container auf einer **Syno
 
 Das Cargo-Paket heißt `inventoryx-synology`, das Binary `inventoryx`. Die Unraid-Plugin-Dateien sind entfernt.
 
-Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 6 sind im Code fertig (Phase 4 = Hardlinks), von Phase 7 ist Teil a fertig (`IX_AUTH=off`, nur ohne `IX_DELETE_ROOTS`, 85 Tests), als Nächstes kommt Teil b (Löschen auf der Synology). Auf der NAS ist noch nichts gestartet getestet.
+Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 6 sind im Code fertig (Phase 4 = Hardlinks), von Phase 7 sind Teil a (`IX_AUTH=off`, nur ohne `IX_DELETE_ROOTS`) und Teil b (Löschen auf der Synology, Backend) und Teil c (Lösch-Dialoge in `web/`) im Code fertig (96 Tests), die `.env` wird bei jedem Start vom Programm selbst gelesen, als Nächstes kommen der Test auf der NAS und die Prüfung der Dialoge im Browser (bisher nur `node --check`, Schlüsselvergleich und Auslieferung geprüft). Auf der NAS ist noch nichts gestartet getestet.
 
 ## Entscheidungen des Nutzers (final, nicht erneut aufrollen)
 
@@ -18,7 +18,7 @@ Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasen
 - Kein GitHub Actions. Gebaut wird im Container Manager der NAS.
 - Beide externen Platten werden als **ext4** neu formatiert, gesichert wird komplett mit **Hyper Backup** (Paragon extFS für den Notfall am Mac). Das `rsync --link-dest`-Skript entfällt. Hardlinks (Phase 4) sind zurückgestellt.
 - Basic Auth mit einem Benutzer, HTTPS über den DSM-Reverse-Proxy. UI zweisprachig. `@eaDir`, `#snapshot`, `@sharesnap` standardmäßig ausblenden, `#recycle` zählen. Löschen standardmäßig aus (Details in `PLAN.md`).
-- Host-Port 5858, Image `ubi9/ubi` (Builder und Laufzeit), Compose mit `.env` (`IX_USER`, `IX_PASSWORD`, `IX_ALLOWED_HOSTS`) und `IX_HOST_ROOT=/host`.
+- Host-Port 5858, Image `ubi9/ubi` (Builder und Laufzeit), Compose mit `.env` (`IX_AUTH`, `IX_USER`, `IX_PASSWORD`, `IX_ALLOWED_HOSTS`, `IX_DELETE_ROOTS`), die das Programm selbst liest (`IX_ENV_FILE=/config/.env`), und `IX_HOST_ROOT=/host`.
 
 ## Umgebungsvariablen und Schnittstellen
 
@@ -26,9 +26,12 @@ Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasen
 |---|---|
 | `IX_USER`, `IX_PASSWORD` oder `IX_PASSWORD_FILE` | Login (Pflicht für jede Nicht-Loopback-Adresse); unvollständig = Startfehler |
 | `IX_ALLOWED_HOSTS` | kommagetrennte Host-Namen ohne Port; ohne Liste wird der Host-Header nur ohne Login geprüft |
+| `IX_ENV_FILE` | Pfad der Einstellungsdatei (Compose: `/config/.env`). Wird bei jedem Start gelesen und überschreibt die Container-Umgebung; fehlt die Datei, gelten die Vorgaben, ist sie unlesbar, ist das ein Startfehler. Deshalb wirkt eine geänderte `.env` nach einem Neustart |
 | `IX_HOST_ROOT` | schaltet die Synology-Erkennung ein (Compose: `/host`) |
+| `IX_AUTH` | `off` schaltet den Login ab (nur ohne `IX_DELETE_ROOTS`). Standard: aus, solange kein `IX_USER` gesetzt ist |
+| `IX_DELETE_ROOTS` | kommagetrennte absolute Container-Pfade, in denen gelöscht werden darf (z. B. `/host/volumeUSB1/usbshare1-1`); braucht Login und `IX_HOST_ROOT`, der Mount muss ohne `:ro` sein; leer = Löschen aus |
 
-Routen (alle hinter dem Login): `GET /api/status`, `GET /api/targets`, `POST /api/scan`, `POST /api/open`, `POST /api/forget`, `POST /api/cancel`, `POST /api/unload`, `POST /api/delete` (nur Unraid), dazu die Leseroutinen für Baum, Treemap, Statistik und Suche.
+Routen (alle hinter dem Login): `GET /api/status`, `GET /api/targets`, `POST /api/scan`, `POST /api/open`, `POST /api/forget`, `POST /api/cancel`, `POST /api/unload`, `POST /api/delete` (Synology, nur in `IX_DELETE_ROOTS`, nur bei offenem Fenster), `POST /api/delete-enable` und `POST /api/delete-disable` (30-Minuten-Fenster), `GET /api/delete-check`, dazu die Leseroutinen für Baum, Treemap, Statistik und Suche.
 
 ## Umgebung und Befehle
 
@@ -50,13 +53,14 @@ Docker ist lokal nicht installiert (nur `podman`). Der Container-Build läuft au
 
 ## „CI“ und Build
 
-Es gibt **keine GitHub Actions**. Die Qualitätssicherung ist `cargo test` lokal und im `Dockerfile` des Container-Builds. Schlägt ein Test fehl, muss der Image-Build fehlschlagen. Das Image basiert auf Red Hat UBI 9 (`ubi9/ubi` zum Bauen, `ubi9/ubi` auch zur Laufzeit, wegen `curl` für den Healthcheck). Gebaut wird im Container Manager der Synology (Projekt mit `build:`), die Quellen liegen unter `/volume1/docker/inventoryx`.
+Es gibt **keine GitHub Actions**. Die Qualitätssicherung ist `cargo test` lokal und im `Dockerfile` des Container-Builds. Schlägt ein Test fehl, muss der Image-Build fehlschlagen. Das Image basiert auf Red Hat UBI 9 (`ubi9/ubi` zum Bauen, `ubi9/ubi` auch zur Laufzeit, der Healthcheck ist `inventoryx health`). Gebaut wird im Container Manager der Synology (Projekt mit `build:`), die Quellen liegen unter `/volume1/docker/inventoryx`.
 
 ## Aufbau
 
 | Pfad | Inhalt |
 |---|---|
 | `src/main.rs`, `src/http.rs` | Start, eigener minimaler HTTP-Server mit Host-, Anmelde- und Origin-Prüfung |
+| `src/envfile.rs`, `src/health.rs`, `src/log.rs` | Einlesen der `.env`; Unterbefehl `inventoryx health` (Healthcheck); Log-Zeilen mit UTC-Zeit |
 | `src/auth.rs` | Basic Auth (`IX_USER`, `IX_PASSWORD`/`IX_PASSWORD_FILE`), Sperre nach Fehlversuchen |
 | `src/api.rs` | Routen, Scan-Verwaltung, Lösch-Ablauf |
 | `src/persist.rs`, `src/known.rs` | ein gespeicherter Scan pro Ziel; gemerkte externe Laufwerke (`drives.json`) |
@@ -114,8 +118,7 @@ Das externe SATA-Backup-Laufwerk nutzt **`rsync --link-dest`** auf **HFS+**. Har
 ## Bekannte Stolperfallen auf der NAS
 
 - Der HFS+-Treiber von DSM hat beim Schreiben einen Deadlock (Hyper-Backup-Ziel `satashare2-1`, seit Wochen hängende Kernel-Prozesse, `dmesg` zeigt immer wieder dieselbe Kette `hfsplus_file_extend → hfsplus_ext_read_extent → hfsplus_find_init`). HFS+ nie mit Schreiblast an der NAS betreiben. Beide Platten werden deshalb auf ext4 umgestellt.
-- Das Laufwerk `satashare2-1` (Hyper Backup, HFS+) hat hängende Kernel-Prozesse. **Nicht in den Container einhängen**, bis es repariert ist. Ein Container-Start mit diesem Mount bleibt im Kernel stecken und lässt sich nur durch einen NAS-Neustart beenden.
-- Vor dem Neustart der NAS den Hyper-Backup-Zeitplan deaktivieren, sonst hängt es danach wieder.
+- Das Laufwerk `satashare2-1` (Hyper Backup) hing früher im Kernel, ein Container-Start mit diesem Mount blieb stecken. Laut Nutzer hängt es nicht mehr, es ist wieder in der Compose-Datei eingehängt. Hängt ein Mount erneut (`runc` im Zustand `D`), den Eintrag wieder auskommentieren und die Regeln unten beachten.
 - Der Container Manager startet alle paar Sekunden `docker-compose … ps -qa`; bei hängendem Daemon stauen sich diese Prozesse (`sudo pkill -f 'docker-compose -p inventoryx'`). `sudo synopkg restart ContainerManager` hilft nur, solange kein `runc` in `D` steht.
 - Der Legacy-Builder der Synology scheitert bei mehreren `COPY --from`-Schritten hintereinander (`failed to get layer`): ein einziges `COPY --from=build /rootfs/ /` verwenden.
 - Der Scan als PID 1 ignoriert SIGTERM (`init: true` in Compose).

@@ -1,7 +1,9 @@
-// InventoryX — HTTP routes. Everything reads, except `delete`, which is guarded by
-// guard.rs and carried out by remove.rs.
+// InventoryX — HTTP routes. Everything reads, except `delete` (and its on/off switch),
+// which is guarded by guard.rs and carried out by remove.rs.
 // GPL-3.0-or-later.
 
+use crate::auth::{Auth, Verdict as Login};
+use crate::guard::{self, Facts};
 use crate::http::{Request, Response};
 use crate::index::*;
 use crate::kinds::{self, KindTable};
@@ -12,7 +14,7 @@ use crate::stats;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Loaded {
@@ -60,12 +62,28 @@ pub struct App {
     /// The function that removes a path from disk. Always `remove::remove`, except in
     /// tests, which substitute a recorder so that no test ever deletes anything.
     remover: crate::remove::Remover,
+    /// The login, to ask for the password again. Without one nothing can be deleted.
+    auth: Option<Arc<Auth>>,
+    /// Deleting is switched on until then. In memory only: a restart switches it off.
+    delete_until: Mutex<Option<Instant>>,
+    /// The clock the 30 minutes are measured with. Tests move it.
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// Whether the filesystem holding a path is mounted read-only. Tests replace it.
+    read_only: fn(&[u8]) -> bool,
 }
+
+/// How long deleting stays switched on after the password was typed.
+const DELETE_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// A delete that passed every guard, with what is on disk right now.
 struct Checked {
     paths: Vec<Vec<u8>>,
-    typed: Option<String>,
+    /// The path as the page shows it. The user must type it exactly.
+    path: String,
+    /// The password is asked for again (a whole share, or the top of a delete folder).
+    needs_password: bool,
+    /// The share to move the item out of, into its `#recycle` folder, if that is possible.
+    recycle_share: Option<Vec<u8>>,
     is_dir: bool,
     files: u64,
     bytes: u64,
@@ -100,6 +118,53 @@ const STYLE_CSS: &str = include_str!("../web/style.css");
 
 fn text(b: &[u8]) -> String { String::from_utf8_lossy(b).into_owned() }
 
+/// What the page sends to delete something.
+struct DeleteReq<'a> {
+    scan: &'a str,
+    id: u32,
+    token: &'a str,
+    /// The full path, typed exactly as the page shows it.
+    confirm_path: &'a str,
+    /// The password again, for a whole share.
+    password: &'a str,
+    /// Move to the share's `#recycle` instead of deleting.
+    recycle: bool,
+}
+
+/// The share whose `#recycle` folder the item can be moved into: it has one (a real folder,
+/// not a link), the item is not in it already, and both are on the same filesystem.
+fn recycle_share(facts: &Facts, paths: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let [path] = paths else { return None };
+    let (share, inside) = guard::split_share(&facts.host_root, path)?;
+    if inside == b"#recycle" || inside.starts_with(b"#recycle/") { return None; }
+    let bin = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(&[share.as_slice(), b"/#recycle"].concat())).ok()?;
+    let item = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+    (bin.is_dir() && bin.dev() == item.dev()).then_some(share)
+}
+
+/// A line of the audit log holds one record: control characters (a new line in a file name)
+/// would break it.
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// `1970-01-01T00:00:00Z`, from seconds since 1970 (UTC).
+pub fn iso_utc(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 fn node_json(ix: &Index, id: u32) -> Value {
     let n = &ix.nodes[id as usize];
     json!({
@@ -119,7 +184,7 @@ fn node_with_path(ix: &Index, id: u32) -> Value {
 }
 
 impl App {
-    pub fn new(platform: Platform, store: Store) -> Arc<Self> {
+    pub fn new(platform: Platform, store: Store, auth: Option<Arc<Auth>>) -> Arc<Self> {
         Arc::new(App {
             loaded: RwLock::new(None),
             job: Mutex::new(Job { running: false, progress: Arc::new(Progress::default()),
@@ -130,32 +195,104 @@ impl App {
             deleting: Mutex::new(()),
             del_job: Mutex::new(DelJob::default()),
             remover: default_remover(),
+            auth,
+            delete_until: Mutex::new(None),
+            clock: Box::new(Instant::now),
+            read_only: scan::is_read_only,
         })
+    }
+
+    /// Seconds deleting stays switched on; 0 when it is off.
+    fn delete_remaining(&self) -> u64 {
+        let until = *self.delete_until.lock().unwrap();
+        let left = until.map_or(Duration::ZERO, |u| u.saturating_duration_since((self.clock)()));
+        if left.is_zero() { 0 } else { left.as_secs().max(1) }
+    }
+
+    fn require_window(&self) -> Result<(), (u16, String)> {
+        if self.delete_remaining() == 0 {
+            return Err((403, "Deleting is switched off. Switch it on in the settings first.".into()));
+        }
+        Ok(())
+    }
+
+    /// Appends one line to `audit.log` in the data folder: time, user, action, path, files,
+    /// bytes and result, separated by tabs. The password never goes in. The file is created
+    /// readable by the owner only.
+    fn audit(&self, action: &str, path: &str, files: u64, bytes: u64, result: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = self.store_dir().map(|d| d.join("audit.log"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "there is no data folder for it"))?;
+        let user = self.auth.as_ref().map_or_else(|| "-".to_string(), |a| a.user());
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let line = format!("{}\t{}\t{action}\t{}\t{files}\t{bytes}\t{}\n",
+                           iso_utc(secs), clean(&user), clean(path), clean(result));
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file)?.write_all(line.as_bytes())
+    }
+
+    /// Switches deleting on for 30 minutes after the password was typed again.
+    fn delete_enable(&self, body: &Value) -> Result<Value, (u16, String)> {
+        let drive = body["drive"].as_str().unwrap_or("");
+        let r = self.enable_checked(body, drive);
+        if let Err((code, why)) = &r {
+            if *code != 500 { let _ = self.audit("enable", drive, 0, 0, &format!("refused: {why}")); }
+        }
+        r
+    }
+
+    fn enable_checked(&self, body: &Value, drive: &str) -> Result<Value, (u16, String)> {
+        let Some(auth) = &self.auth else { return Err((403, "Deleting needs the login.".into())) };
+        let roots = self.platform.delete_roots();
+        if roots.is_empty() {
+            return Err((403, "Deleting is not set up on this server (IX_DELETE_ROOTS).".into()));
+        }
+        if body["understood"] != true {
+            return Err((400, "Confirm that you know deleting is final.".into()));
+        }
+        if !roots.iter().any(|r| r.name == drive) {
+            return Err((400, "Type the name of the drive exactly.".into()));
+        }
+        match auth.check_password(body["password"].as_str().unwrap_or("")) {
+            Login::Allowed => {}
+            Login::Denied => return Err((403, "Wrong password.".into())),
+            Login::Locked => return Err((429, "Too many failed attempts, try again later.".into())),
+        }
+        // Without a log nothing may be deleted, so do not even switch it on.
+        self.audit("enable", drive, 0, 0, "ok")
+            .map_err(|e| (500, format!("The audit log cannot be written ({e}). Deleting stays off.")))?;
+        *self.delete_until.lock().unwrap() = Some((self.clock)() + DELETE_WINDOW);
+        Ok(json!({ "ok": true, "remaining": DELETE_WINDOW.as_secs() }))
+    }
+
+    fn delete_disable(&self) -> Value {
+        *self.delete_until.lock().unwrap() = None;
+        let _ = self.audit("disable", "-", 0, 0, "ok");
+        json!({ "ok": true })
     }
 
     /// Applies every guard to node `id` and looks at what is on disk now. Reads only.
     fn delete_checked(&self, l: &Loaded, id: u32) -> Result<Checked, (u16, String)> {
         use std::os::unix::ffi::OsStrExt;
-        let settings = self.platform.delete_settings();
-        if !settings.enabled {
-            return Err((403, "Deleting is turned off. It can be turned on in the InventoryX settings.".into()));
-        }
         let Some(facts) = self.platform.delete_facts() else {
-            return Err((403, "Deleting is only available on Unraid.".into()));
+            return Err((403, "Deleting is not set up on this server (IX_DELETE_ROOTS).".into()));
         };
         let ix = &l.index;
         let node = &ix.nodes[id as usize];
-        // Only paths that exist now: a folder of a share need not be on every disk.
+        // Only paths that exist now.
         let mut paths: Vec<Vec<u8>> = ix.paths_on_disk(id).into_iter()
             .filter(|p| std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(p)).is_ok())
             .collect();
         paths.sort();
         paths.dedup();
-        let judge = |bytes: u64| crate::guard::judge(&facts, &crate::guard::Item {
-            paths: paths.clone(), is_scan_root: id == ROOT, flags: node.flags, bytes,
-        });
-        if let crate::guard::Verdict::Blocked(why) = judge(node.physical.max(node.logical)) {
-            return Err((403, why));
+        let needs_password = match guard::judge(&facts, &guard::Item {
+            paths: paths.clone(), is_scan_root: id == ROOT, flags: node.flags,
+        }) {
+            guard::Verdict::Blocked(why) => return Err((403, why)),
+            guard::Verdict::Allowed { needs_password } => needs_password,
+        };
+        if paths.iter().any(|p| (self.read_only)(p)) {
+            return Err((403, "This drive is mounted read-only, so nothing on it can be deleted.".into()));
         }
         // The rules were applied to the path as written. Make sure no folder on the way
         // has since become a link to somewhere else.
@@ -193,13 +330,8 @@ impl App {
             return Err(changed("Something here has changed since it was scanned.".into()));
         }
 
-        // The size that decides whether DELETE must be typed is what is really on disk,
-        // with every hard link counted in full.
+        // What is really on disk, with every hard link counted in full.
         let bytes = bytes.max(node.physical).max(node.logical);
-        let typed = match judge(bytes) {
-            crate::guard::Verdict::Blocked(why) => return Err((403, why)),
-            crate::guard::Verdict::Allowed { typed } => typed,
-        };
         // Ties the confirmation the user saw to exactly this item, these paths and this
         // content. A request with another token is refused.
         let mut h: u64 = 0xcbf29ce484222325;
@@ -211,14 +343,16 @@ impl App {
         mix(&files.to_le_bytes());
         mix(&bytes.to_le_bytes());
         mix(&newest.to_le_bytes());
-        Ok(Checked { paths, typed, is_dir: node.is_dir(), files, bytes, token: format!("{h:016x}"), mounts })
+        let recycle_share = recycle_share(&facts, &paths);
+        Ok(Checked { paths, path: text(&ix.display_path(id)), needs_password, recycle_share, is_dir: node.is_dir(),
+                     files, bytes, token: format!("{h:016x}"), mounts })
     }
 
     fn delete_check(&self, l: &Loaded, id: u32) -> Value {
         let ix = &l.index;
         let node = &ix.nodes[id as usize];
         let mut v = json!({
-            "allowed": false, "reason": Value::Null, "typed": false, "typed_reason": Value::Null,
+            "allowed": false, "reason": Value::Null, "needs_password": false, "recycle_available": false,
             "name": text(ix.name(id)), "path": text(&ix.display_path(id)), "paths": [],
             "dir": node.is_dir(), "files": node.files, "bytes": node.physical.max(node.logical),
             "frees": ix.freed(id).1, "frees_less": ix.freed(id).1 < node.full_physical, "token": Value::Null,
@@ -227,8 +361,8 @@ impl App {
             Err((_, why)) => v["reason"] = json!(why),
             Ok(c) => {
                 v["allowed"] = json!(true);
-                v["typed"] = json!(c.typed.is_some());
-                v["typed_reason"] = json!(c.typed);
+                v["needs_password"] = json!(c.needs_password);
+                v["recycle_available"] = json!(c.recycle_share.is_some());
                 v["paths"] = json!(c.paths.iter().map(|p| text(p)).collect::<Vec<_>>());
                 v["files"] = json!(c.files);
                 v["bytes"] = json!(c.bytes);
@@ -246,28 +380,60 @@ impl App {
         }
     }
 
-    /// Starts deleting node `id` for good, if every guard agrees. The removal runs in the
-    /// background; `status` reports its progress and outcome.
-    fn delete(self: &Arc<Self>, scan: &str, id: u32, confirm: &str, token: &str) -> Result<Value, (u16, String)> {
+    /// Starts deleting node `id` for good (or moving it to the recycle bin), if every guard
+    /// agrees. The work runs in the background; `status` reports its progress and outcome.
+    /// Every attempt after deleting was switched on leaves a line in the audit log.
+    fn delete(self: &Arc<Self>, r: &DeleteReq) -> Result<Value, (u16, String)> {
+        self.require_window()?;
+        let action = if r.recycle { "recycle" } else { "delete" };
+        let (path, files, bytes) = self.loaded().filter(|l| l.id.to_string() == r.scan)
+            .and_then(|l| l.index.node(r.id).map(|n| (text(&l.index.display_path(r.id)), n.files as u64, n.physical.max(n.logical))))
+            .unwrap_or_else(|| ("-".to_string(), 0, 0));
+        let result = self.delete_checked_and_start(r, action);
+        if let Err((_, why)) = &result {
+            let _ = self.audit(action, &path, files, bytes, &format!("refused: {why}"));
+        }
+        result
+    }
+
+    fn delete_checked_and_start(self: &Arc<Self>, r: &DeleteReq, action: &'static str) -> Result<Value, (u16, String)> {
+        let id = r.id;
         let _one_at_a_time = self.deleting.lock().unwrap();
         if self.job.lock().unwrap().running { return Err((409, "A scan is running.".into())); }
         if self.del_job.lock().unwrap().active { return Err((409, "Another delete is still running.".into())); }
         let Some(l) = self.loaded() else { return Err((409, "No scan loaded.".into())) };
         // The request must name the scan it was made against: ids mean nothing in another.
-        if l.id.to_string() != scan {
+        if l.id.to_string() != r.scan {
             return Err((409, "The scan has changed since this page loaded. Reload the page.".into()));
         }
         if id as usize >= l.index.nodes.len() { return Err((400, "Unknown item.".into())); }
         let c = self.delete_checked(&l, id)?;
-        if token.is_empty() || c.token != token {
+        if r.token.is_empty() || c.token != r.token {
             return Err((409, "This item is not what the confirmation showed. Close the dialog and try again.".into()));
         }
-        if c.typed.is_some() && confirm != "DELETE" {
-            return Err((400, "Type DELETE to confirm.".into()));
+        if r.confirm_path != c.path {
+            return Err((400, "Type the full path exactly to confirm.".into()));
         }
+        if c.needs_password {
+            let login = self.auth.as_ref().map(|a| a.check_password(r.password));
+            match login {
+                Some(Login::Allowed) => {}
+                Some(Login::Locked) => return Err((429, "Too many failed attempts, try again later.".into())),
+                _ => return Err((403, "This needs your password. Type it again.".into())),
+            }
+        }
+        // Moving to the recycle bin is never silently turned into a real delete.
+        let to_bin = if r.recycle {
+            Some(c.recycle_share.clone().ok_or((400,
+                "This cannot be moved to a recycle bin: its share has no #recycle folder, or it is already in it, \
+                 or on another filesystem. Nothing was changed.".to_string()))?)
+        } else { None };
         let scan_id = l.id;
-        let label = text(&l.index.display_path(id));
+        let label = c.path.clone();
         drop(l);
+        // No unlogged deletes: if the line cannot be written, nothing happens.
+        self.audit(action, &c.path, c.files, c.bytes, "started")
+            .map_err(|e| (500, format!("The audit log cannot be written ({e}). Nothing was changed.")))?;
 
         let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
         *self.del_job.lock().unwrap() = DelJob { active: true, label: label.clone(), total: c.files, done: done.clone(), error: None };
@@ -276,14 +442,20 @@ impl App {
         let spawned = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
             let mut error = None;
             for p in &c.paths {
-                app.log(&format!("deleting {} ({} files, {} bytes)", text(p), c.files, c.bytes));
-                if let Err(e) = (app.remover)(p, c.is_dir, &c.mounts, c.files, &done) {
-                    app.log(&format!("delete of {} failed: {e}", text(p)));
-                    error = Some(format!(
-                        "Could not delete {}: {e}. Part of it may already be gone; refresh the scan.", text(p)));
+                app.log(&format!("{action} {} ({} files, {} bytes)", text(p), c.files, c.bytes));
+                let result = match &to_bin {
+                    Some(share) => crate::remove::recycle(p, share).map(|_| done.store(c.files, Relaxed)),
+                    None => (app.remover)(p, c.is_dir, &c.mounts, c.files, &done),
+                };
+                if let Err(e) = result {
+                    app.log(&format!("{action} of {} failed: {e}", text(p)));
+                    error = Some(match &to_bin {
+                        Some(_) => format!("Could not move {} to the recycle bin: {e}. Nothing was changed.", text(p)),
+                        None => format!("Could not delete {}: {e}. Part of it may already be gone; refresh the scan.", text(p)),
+                    });
                     break;
                 }
-                app.log(&format!("deleted {}", text(p)));
+                app.log(&format!("{action} of {} done", text(p)));
             }
             if error.is_none() {
                 // Take the item out of the index, then save the index again.
@@ -292,7 +464,10 @@ impl App {
                     match slot.as_mut() {
                         Some(arc) if arc.id == scan_id => {
                             let loaded = Arc::make_mut(arc);
+                            let free = loaded.index.fs_free;
                             loaded.index.mark_removed(id);
+                            // A move to the recycle bin gives nothing back.
+                            if to_bin.is_some() { loaded.index.fs_free = free; }
                             loaded.has_removals = true;
                             Some(arc.clone())
                         }
@@ -305,6 +480,10 @@ impl App {
                         .map_err(|e| format!("The scan could not be saved to {}: {e}", dir.display()));
                 }
             }
+            let result = match &error { None => "ok".to_string(), Some(e) => format!("failed: {e}") };
+            if let Err(e) = app.audit(action, &label, c.files, c.bytes, &result) {
+                app.log(&format!("the audit log could not be written: {e}"));
+            }
             let mut job = app.del_job.lock().unwrap();
             job.active = false;
             job.error = error;
@@ -315,7 +494,7 @@ impl App {
             job.error = Some(format!("Could not start: {e}"));
             return Err((500, e.to_string()));
         }
-        Ok(json!({ "started": true, "files": files, "bytes": bytes }))
+        Ok(json!({ "started": true, "files": files, "bytes": bytes, "recycle": r.recycle }))
     }
 
     fn store_dir(&self) -> Option<std::path::PathBuf> {
@@ -339,6 +518,7 @@ impl App {
             loaded.from_disk = true;
             let mut slot = self.loaded.write().unwrap();
             if slot.is_none() {
+                crate::log::info(&format!("loaded the saved scan of {}", loaded.index.label));
                 *slot = Some(Arc::new(loaded));
                 *self.saved.lock().unwrap() = Ok(Some(dir.to_string_lossy().into_owned()));
             }
@@ -346,6 +526,47 @@ impl App {
     }
 
     fn loaded(&self) -> Option<Arc<Loaded>> { self.loaded.read().unwrap().clone() }
+
+    /// What this server found at start, one line each: where it runs, which drives it sees,
+    /// where scans are kept and whether deleting is possible.
+    pub fn log_startup(&self) {
+        use crate::log::info;
+        if self.platform.is_synology() {
+            info("platform: Synology (IX_HOST_ROOT is set)");
+            let targets = self.platform.targets();
+            if targets.is_empty() {
+                info("drives: none found below IX_HOST_ROOT; check the volumes in the compose file");
+            }
+            for t in targets {
+                info(&format!("drive: {} ({}), {} used of {}", t.label, t.detail,
+                              crate::log::size(t.total.saturating_sub(t.free)), crate::log::size(t.total)));
+            }
+        } else if self.platform.is_unraid() {
+            info("platform: Unraid");
+        } else {
+            info("platform: generic Linux/Unix (no drive list, enter a folder to scan)");
+        }
+        match self.store_dir() {
+            None => info("saved scans: off, a scan is lost when the server stops"),
+            Some(dir) => {
+                let saved = crate::persist::list(&dir);
+                info(&format!("saved scans: {} in {}", saved.len(), dir.display()));
+                for s in saved {
+                    info(&format!("saved scan: {} ({} files, {})", s.label, s.files, crate::log::size(s.physical)));
+                }
+            }
+        }
+        let roots = self.platform.delete_roots();
+        if roots.is_empty() {
+            info("deleting: off");
+        } else {
+            for r in roots {
+                info(&format!("deleting: possible in {}{}, after switching it on in the page", r.name,
+                              if (self.read_only)(&r.path) { " (mounted read-only, so not here)" } else { "" }));
+            }
+        }
+        info("ready");
+    }
 
     /// Opens the saved scan of `target` instead of scanning, for example of a drive that
     /// is not connected right now.
@@ -435,6 +656,7 @@ impl App {
             *job = Job { running: true, progress: progress.clone(), started: Instant::now(),
                          label: spec.label.clone(), error: None };
         }
+        crate::log::info(&format!("scan started: {}{}", spec.label, if show_system { " (with system folders)" } else { "" }));
         // One scan at a time: the previous index is released before the new one is built.
         *self.loaded.write().unwrap() = None;
         self.load_settled.store(true, Relaxed);
@@ -445,6 +667,9 @@ impl App {
             let mut error = None;
             match result {
                 Ok(index) => {
+                    let r = &index.nodes[0];
+                    crate::log::info(&format!("scan finished: {} — {} files, {} on disk, {:.1} s, {} folders unreadable",
+                        index.label, r.files, crate::log::size(r.physical), index.duration.as_secs_f64(), index.unreadable));
                     let loaded = Arc::new(App::finish(index, target));
                     // Ready to browse first; saving a large index takes a moment.
                     *app.loaded.write().unwrap() = Some(loaded.clone());
@@ -455,9 +680,13 @@ impl App {
                             .map_err(|e| format!("The scan could not be saved to {}: {e}", dir.display())),
                     };
                 }
-                Err(scan::ScanError::Cancelled) => {}
-                Err(e) => error = Some(e.to_string()),
+                Err(scan::ScanError::Cancelled) => crate::log::info("scan cancelled"),
+                Err(e) => {
+                    crate::log::info(&format!("scan failed: {e}"));
+                    error = Some(e.to_string());
+                }
             }
+            if let Err(e) = &*app.saved.lock().unwrap() { crate::log::info(e); }
             let mut job = app.job.lock().unwrap();
             job.running = false;
             job.error = error;
@@ -483,6 +712,8 @@ impl App {
             "label": s.label, "fraction": s.fraction(),
             "entries": s.entries.load(Relaxed), "bytes": s.bytes.load(Relaxed),
         })).collect();
+        let roots = self.platform.delete_roots();
+        let remaining = self.delete_remaining();
         let deleting = {
             let d = self.del_job.lock().unwrap();
             json!({ "active": d.active, "label": d.label, "total": d.total,
@@ -492,7 +723,10 @@ impl App {
             "state": state,
             "platform": if self.platform.is_unraid() { "unraid" } else if self.platform.is_synology() { "synology" } else { "generic" },
             "version": env!("CARGO_PKG_VERSION"),
-            "can_delete": self.platform.delete_settings().enabled,
+            "can_delete": !roots.is_empty(),
+            "delete_active": remaining > 0,
+            "delete_remaining": remaining,
+            "delete_roots": roots.iter().map(|r| json!({ "name": r.name, "read_only": (self.read_only)(&r.path) })).collect::<Vec<_>>(),
             "error": job.error,
             "deleting": deleting,
             "progress": {
@@ -560,14 +794,25 @@ impl App {
                     Err((code, msg)) => Response::error(code, &msg),
                 };
             }
+            ("POST", "/api/delete-enable") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                return match self.delete_enable(&body) {
+                    Ok(v) => Response::json(v),
+                    Err((code, msg)) => Response::error(code, &msg),
+                };
+            }
+            ("POST", "/api/delete-disable") => return Response::json(self.delete_disable()),
             ("POST", "/api/delete") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let (Some(scan), Some(node)) = (body["scan"].as_str(), body["node"].as_u64()) else {
                     return Response::error(400, "Missing scan or node");
                 };
-                let Ok(node) = u32::try_from(node) else { return Response::error(400, "Unknown item.") };
-                let (confirm, token) = (body["confirm"].as_str().unwrap_or(""), body["token"].as_str().unwrap_or(""));
-                return match self.delete(scan, node, confirm, token) {
+                let Ok(id) = u32::try_from(node) else { return Response::error(400, "Unknown item.") };
+                let text_of = |k: &str| body[k].as_str().unwrap_or("").to_string();
+                let (token, confirm_path, password) = (text_of("token"), text_of("confirm_path"), text_of("password"));
+                let request = DeleteReq { scan, id, token: &token, confirm_path: &confirm_path, password: &password,
+                                          recycle: body["recycle"].as_bool().unwrap_or(false) };
+                return match self.delete(&request) {
                     Ok(v) => Response::json(v),
                     Err((code, msg)) => Response::error(code, &msg),
                 };
@@ -632,6 +877,7 @@ impl App {
                 Response::json(json!({ "nlink": ix.nodes[id as usize].nlink, "seen": group.len(), "paths": paths }))
             }
             "/api/delete-check" => {
+                if let Err((code, why)) = self.require_window() { return Response::error(code, &why); }
                 if l.id.to_string() != req.q("scan") {
                     return Response::error(409, "The scan has changed since this page loaded. Reload the page.");
                 }
@@ -709,7 +955,7 @@ mod tests {
         std::fs::create_dir_all(root.join("b")).unwrap();
         std::fs::hard_link(root.join("a/f.bin"), root.join("b/f.bin")).unwrap();
         let store = fixture("api-links-store");
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store));
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store), None);
         assert_eq!(post(&app, "/api/scan", json!({ "target": format!("path:{}", root.display()) })).status, 200);
         wait_ready(&app);
         let root_node = body(&get(&app, "/api/node", &[("id", "0")]));
@@ -733,11 +979,6 @@ mod tests {
         assert_eq!(all["kinds"][0]["logical"], 12_000);
         let hits = body(&get(&app, "/api/search", &[("q", "f.bin"), ("links", "1")]));
         assert_eq!(hits["total"], 2);
-        // Deleting one link of two gives nothing back; the whole folder does.
-        let scan_id = body(&get(&app, "/api/status", &[]))["scan"]["id"].as_str().unwrap().to_string();
-        let check = |node: String| body(&get(&app, "/api/delete-check", &[("node", &node), ("scan", &scan_id)]));
-        assert_eq!(check(b.to_string())["frees"], 0);
-        assert_eq!(check("0".into())["frees"], root_node["node"]["physical"]);
     }
 
     #[test]
@@ -747,7 +988,7 @@ mod tests {
         write(&root.join("films/line\nbreak.mkv"), 20_000);
         write(&root.join("pic.jpg"), 3_000);
         let store = fixture("api-store");
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store.clone()));
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store.clone()), None);
         assert_eq!(get(&app, "/api/children", &[("node", "0")]).status, 409);
         let target = format!("path:{}", root.display());
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 200);
@@ -797,7 +1038,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(st["scan"]["from_disk"], false);
-        let again = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store));
+        let again = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store), None);
         let st2 = body(&get(&again, "/api/status", &[]));
         assert_eq!(st2["state"], "ready");
         assert_eq!(st2["scan"]["from_disk"], true);
@@ -823,7 +1064,7 @@ mod tests {
     fn second_scan_while_running_is_refused_and_bad_target_rejected() {
         let root = fixture("busy");
         write(&root.join("f"), 1);
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Off);
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Off, None);
         app.job.lock().unwrap().running = true;
         let target = format!("path:{}", String::from_utf8_lossy(root.as_os_str().as_bytes()));
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 409);
@@ -843,6 +1084,7 @@ mod tests {
     // ----- deleting: every test uses a recorder in place of the real removal -----
 
     use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
 
     static REMOVED: Mutex<Vec<(Vec<u8>, bool)>> = Mutex::new(Vec::new());
@@ -856,35 +1098,103 @@ mod tests {
         Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not allowed"))
     }
 
-    fn recorded(under: &std::path::Path) -> Vec<(String, bool)> {
+    fn recorded(under: &Path) -> Vec<(String, bool)> {
         let prefix = std::fs::canonicalize(under).unwrap();
         REMOVED.lock().unwrap().iter()
             .filter(|(p, _)| p.starts_with(prefix.as_os_str().as_bytes()))
             .map(|(p, d)| (String::from_utf8_lossy(&p[prefix.as_os_str().len()..]).into_owned(), *d)).collect()
     }
 
-    /// A pretend Unraid server with a scan of disk1 loaded. The files are made to look a
-    /// few seconds old, as on a real server, where a scan is never of brand-new files.
-    fn server(name: &str, cfg: &str, remover: crate::remove::Remover) -> (Arc<App>, std::path::PathBuf, String) {
+    /// Stands in for the `statvfs` check: the drive `usbshare3-1` is read-only.
+    fn read_only_by_name(path: &[u8]) -> bool { String::from_utf8_lossy(path).contains("usbshare3-1") }
+
+    const USB1: &str = "/volumeUSB1/usbshare1-1";
+    const PASSWORD: &str = "s3cret pw";
+
+    struct Srv {
+        app: Arc<App>,
+        root: PathBuf,
+        /// The id of the scan of USB1 that is loaded.
+        scan: String,
+        /// Added to the app's clock.
+        skew: Arc<Mutex<Duration>>,
+    }
+
+    impl Srv {
+        fn host(&self, rel: &str) -> PathBuf { self.root.join("host").join(rel) }
+        fn audit(&self) -> Vec<Vec<String>> {
+            let text = std::fs::read_to_string(self.root.join("data/audit.log")).unwrap_or_default();
+            text.lines().map(|l| l.split('\t').map(String::from).collect()).collect()
+        }
+        /// Switches deleting on the way the page does.
+        fn enable(&self) -> Response {
+            post(&self.app, "/api/delete-enable", json!({ "password": PASSWORD, "understood": true, "drive": USB1 }))
+        }
+        fn scan_of(&self, target: &str, system: bool) -> String {
+            assert_eq!(post(&self.app, "/api/scan", json!({ "target": target, "system": system })).status, 200);
+            wait_ready(&self.app);
+            body(&get(&self.app, "/api/status", &[]))["scan"]["id"].as_str().unwrap().to_string()
+        }
+        fn id_of(&self, name: &str) -> u64 { id_of(&self.app, name) }
+        fn check(&self, scan: &str, id: u64) -> Response {
+            get(&self.app, "/api/delete-check", &[("scan", scan), ("node", &id.to_string())])
+        }
+        /// Asks for a delete the way the page does: check first, then send the token back with
+        /// whatever else the dialog collected, and wait until the work is over.
+        fn delete(&self, scan: &str, id: u64, extra: Value) -> Response {
+            let c = body(&self.check(scan, id));
+            let mut req = json!({ "scan": scan, "node": id, "token": c["token"], "confirm_path": c["path"] });
+            for (k, v) in extra.as_object().unwrap() { req[k] = v.clone(); }
+            let r = post(&self.app, "/api/delete", req);
+            for _ in 0..500 {
+                if body(&get(&self.app, "/api/status", &[]))["deleting"]["active"] == false { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r
+        }
+    }
+
+    /// A pretend NAS: three external drives that may be deleted from (one without a
+    /// recycle bin, one read-only), one that may not, and a login. A scan of the first is
+    /// loaded. The files are made to look a few seconds old, as on a real server.
+    fn server(name: &str, remover: crate::remove::Remover) -> Srv {
         let root = std::fs::canonicalize(fixture(name)).unwrap();
-        let mnt = root.join("mnt");
-        write(&mnt.join("disk1/Media/films/a.mkv"), 40_000);
-        write(&mnt.join("disk1/Media/films/b.mkv"), 20_000);
-        write(&mnt.join("disk1/Media/old/c.mkv"), 5_000);
-        write(&mnt.join("disk1/system/docker/docker.img"), 9_000);
-        write(&mnt.join("disk2/Media/films/d.mkv"), 7_000);
-        write(&mnt.join("user/placeholder"), 1);
-        write(&root.join("config/plugins/inventoryx/inventoryx.cfg"), 0);
-        std::fs::write(root.join("config/plugins/inventoryx/inventoryx.cfg"), cfg).unwrap();
+        let host = root.join("host");
+        for (f, n) in [("volumeUSB1/usbshare1-1/Media/films/a.mkv", 40_000), ("volumeUSB1/usbshare1-1/Media/films/b.mkv", 20_000),
+                       ("volumeUSB1/usbshare1-1/Media/old/c.mkv", 5_000), ("volumeUSB1/usbshare1-1/Docs/readme.txt", 100),
+                       ("volumeUSB1/usbshare1-1/@eaDir/Docs/thumb", 50), ("volumeUSB1/usbshare1-1/#recycle/old-stuff.txt", 10),
+                       ("volumeUSB2/usbshare2-1/Media/x.mkv", 1_000), ("volumeUSB3/usbshare3-1/Media/y.mkv", 1_000),
+                       ("volumeSATA1/satashare1-1/Media/z.mkv", 1_000)] {
+            write(&host.join(f), n);
+        }
+        let h = host.display();
+        let table = root.join("mountinfo");
+        std::fs::write(&table, format!(
+            "1 0 0:1 / {h}/volume1 rw - btrfs /dev/v rw\n\
+             2 0 0:2 / {h}/volumeUSB1/usbshare1-1 rw - ext4 /dev/usb1p1 rw\n\
+             3 0 0:3 / {h}/volumeUSB2/usbshare2-1 rw - ext4 /dev/usb2p1 rw\n\
+             4 0 0:4 / {h}/volumeUSB3/usbshare3-1 ro - ext4 /dev/usb3p1 ro\n\
+             5 0 0:5 / {h}/volumeSATA1/satashare1-1 rw - ext4 /dev/sata1p1 rw\n")).unwrap();
+        let roots = ["volumeUSB1/usbshare1-1", "volumeUSB2/usbshare2-1", "volumeUSB3/usbshare3-1"]
+            .iter().map(|r| host.join(r).as_os_str().as_bytes().to_vec()).collect();
+        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
+                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table, delete_roots: roots }) };
+        let auth = Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new);
+        let store = root.join("data");
+        std::fs::create_dir_all(&store).unwrap();
+        let mut app = App::new(platform, Store::Dir(store), auth);
+        let skew = Arc::new(Mutex::new(Duration::ZERO));
+        {
+            let (a, base, offset) = (Arc::get_mut(&mut app).unwrap(), Instant::now(), skew.clone());
+            a.remover = remover;
+            a.read_only = read_only_by_name;
+            a.clock = Box::new(move || base + *offset.lock().unwrap());
+        }
         // Change times cannot be set, so wait until they are in the past before scanning.
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        let platform = Platform { unraid_mnt: Some(mnt), pools_cfg: root.join("pools"), boot_config: root.join("config"), synology: None };
-        let mut app = App::new(platform, Store::Off);
-        Arc::get_mut(&mut app).unwrap().remover = remover;
-        assert_eq!(post(&app, "/api/scan", json!({ "target": "disk:disk1" })).status, 200);
-        wait_ready(&app);
-        let scan = body(&get(&app, "/api/status", &[]))["scan"]["id"].as_str().unwrap().to_string();
-        (app, root, scan)
+        std::thread::sleep(Duration::from_millis(2100));
+        let mut srv = Srv { app, root, scan: String::new(), skew };
+        srv.scan = srv.scan_of("ext:volumeUSB1/usbshare1-1", false);
+        srv
     }
 
     fn id_of(app: &Arc<App>, name: &str) -> u64 {
@@ -893,23 +1203,6 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} not found"))["id"].as_u64().unwrap()
     }
 
-    fn check(app: &Arc<App>, scan: &str, id: u64) -> Value {
-        body(&get(app, "/api/delete-check", &[("scan", scan), ("node", &id.to_string())]))
-    }
-
-    /// Asks for a delete the way the page does: check first, then send the token back.
-    fn delete(app: &Arc<App>, scan: &str, id: u64, confirm: &str) -> Response {
-        let token = check(app, scan, id)["token"].as_str().unwrap_or("").to_string();
-        let r = post(app, "/api/delete", json!({ "scan": scan, "node": id, "confirm": confirm, "token": token }));
-        for _ in 0..500 {
-            if body(&get(app, "/api/status", &[]))["deleting"]["active"] == false { break; }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        r
-    }
-
-    const ON: &str = "DELETE_ENABLED=\"yes\"\nTYPED_DELETE_GB=\"10\"\n";
-
     #[test]
     #[should_panic(expected = "real delete")]
     fn test_builds_cannot_reach_the_real_delete() {
@@ -917,161 +1210,352 @@ mod tests {
     }
 
     #[test]
-    fn deleting_is_off_until_turned_on() {
-        let (app, root, scan) = server("del-off", "TYPED_DELETE_GB=\"10\"\n", record_only);
-        assert_eq!(body(&get(&app, "/api/status", &[]))["can_delete"], false);
-        let a = id_of(&app, "a.mkv");
-        let c = check(&app, &scan, a);
-        assert_eq!(c["allowed"], false);
-        assert!(c["reason"].as_str().unwrap().contains("turned off"));
-        assert_eq!(delete(&app, &scan, a, "DELETE").status, 403);
-        assert!(recorded(&root).is_empty());
+    fn deleting_is_off_until_switched_on() {
+        let s = server("del-off", record_only);
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!((&st["can_delete"], &st["delete_active"], &st["delete_remaining"]), (&json!(true), &json!(false), &json!(0)));
+        assert_eq!(st["delete_roots"], json!([
+            { "name": "/volumeUSB1/usbshare1-1", "read_only": false },
+            { "name": "/volumeUSB2/usbshare2-1", "read_only": false },
+            { "name": "/volumeUSB3/usbshare3-1", "read_only": true }]));
+        let a = s.id_of("a.mkv");
+        let r = s.check(&s.scan, a);
+        assert_eq!(r.status, 403);
+        assert!(body(&r)["error"].as_str().unwrap().contains("switched off"));
+        assert_eq!(s.delete(&s.scan, a, json!({})).status, 403);
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": s.scan, "node": a, "token": "x", "confirm_path": "x" })).status, 403);
+        assert!(recorded(&s.root).is_empty());
+        assert!(s.audit().is_empty(), "nothing is logged before deleting was switched on");
     }
 
     #[test]
-    fn small_file_deletes_after_plain_confirmation_and_leaves_the_index() {
-        let (app, root, scan) = server("del-file", ON, record_only);
-        assert_eq!(body(&get(&app, "/api/status", &[]))["can_delete"], true);
-        let a = id_of(&app, "a.mkv");
-        let c = check(&app, &scan, a);
-        assert_eq!((c["allowed"].clone(), c["typed"].clone()), (json!(true), json!(false)));
-        assert!(c["paths"][0].as_str().unwrap().ends_with("/mnt/disk1/Media/films/a.mkv"));
-        let token = c["token"].as_str().unwrap().to_string();
-
-        // a request made against another scan, or without the token the dialog was given, is refused
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": "12345", "node": a, "token": token })).status, 409);
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan, "node": a })).status, 409);
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan, "node": a, "token": "0000000000000000" })).status, 409);
-        // the token of one item does not delete another
-        let b = id_of(&app, "b.mkv");
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan, "node": b, "token": token })).status, 409);
-        assert!(recorded(&root).is_empty());
-
-        let before = body(&get(&app, "/api/status", &[]))["scan"]["files"].as_u64().unwrap();
-        let r = delete(&app, &scan, a, "");
-        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        assert_eq!(recorded(&root), [("/mnt/disk1/Media/films/a.mkv".to_string(), false)]);
+    fn a_server_without_delete_folders_or_login_cannot_delete() {
+        let root = fixture("del-none");
+        write(&root.join("host/volumeUSB1/usbshare1-1/f"), 1);
+        let table = root.join("mountinfo");
+        std::fs::write(&table, "").unwrap();
+        let syn = |roots: Vec<Vec<u8>>| Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
+            synology: Some(crate::platform::Synology { host_root: root.join("host"), mountinfo: table.clone(), delete_roots: roots }) };
+        let enable = json!({ "password": PASSWORD, "understood": true, "drive": USB1 });
+        let auth = || Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new);
+        // no folders: not set up
+        let app = App::new(syn(vec![]), Store::Off, auth());
         let st = body(&get(&app, "/api/status", &[]));
+        assert_eq!((&st["can_delete"], &st["delete_roots"]), (&json!(false), &json!([])));
+        assert_eq!(post(&app, "/api/delete-enable", enable.clone()).status, 403);
+        // folders but no login (never started that way; the server checks again)
+        let usb = std::fs::canonicalize(root.join("host/volumeUSB1/usbshare1-1")).unwrap();
+        let app = App::new(syn(vec![usb.as_os_str().as_bytes().to_vec()]), Store::Off, None);
+        assert_eq!(post(&app, "/api/delete-enable", enable).status, 403);
+        assert_eq!(body(&get(&app, "/api/status", &[]))["delete_active"], false);
+    }
+
+    #[test]
+    fn switching_on_needs_the_password_the_tick_and_the_drive_name() {
+        let s = server("del-enable", record_only);
+        let enable = |v: Value| post(&s.app, "/api/delete-enable", v).status;
+        assert_eq!(enable(json!({ "password": PASSWORD, "drive": USB1 })), 400, "no tick");
+        assert_eq!(enable(json!({ "password": PASSWORD, "understood": false, "drive": USB1 })), 400);
+        assert_eq!(enable(json!({ "password": PASSWORD, "understood": true, "drive": "usbshare1-1" })), 400, "name not typed in full");
+        assert_eq!(enable(json!({ "password": PASSWORD, "understood": true, "drive": "/volumeUSB9/usbshare9-1" })), 400);
+        assert_eq!(enable(json!({ "password": "wrong", "understood": true, "drive": USB1 })), 403);
+        assert_eq!(enable(json!({ "understood": true, "drive": USB1 })), 403);
+        assert_eq!(body(&get(&s.app, "/api/status", &[]))["delete_active"], false);
+
+        let r = s.enable();
+        assert_eq!(r.status, 200);
+        assert_eq!(body(&r)["remaining"], 1800);
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!(st["delete_active"], true);
+        assert!(st["delete_remaining"].as_u64().unwrap() > 1790);
+        assert_eq!(s.check(&s.scan, s.id_of("a.mkv") ).status, 200);
+
+        // it can be switched off at any time
+        assert_eq!(post(&s.app, "/api/delete-disable", json!({})).status, 200);
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!((&st["delete_active"], &st["delete_remaining"]), (&json!(false), &json!(0)));
+        assert_eq!(s.check(&s.scan, s.id_of("a.mkv")).status, 403);
+
+        // every try left a line, the password is nowhere, and only the owner can read the log
+        let log = s.audit();
+        let actions: Vec<(&str, &str)> = log.iter().map(|l| (l[2].as_str(), l[6].as_str())).collect();
+        assert_eq!(actions.len(), 8);
+        assert!(actions[..6].iter().all(|(a, r)| *a == "enable" && r.starts_with("refused: ")), "{actions:?}");
+        assert_eq!(&actions[6..], [("enable", "ok"), ("disable", "ok")]);
+        assert_eq!((log[6][1].as_str(), log[6][3].as_str()), ("alice", USB1));
+        let raw = std::fs::read_to_string(s.root.join("data/audit.log")).unwrap();
+        assert!(!raw.contains("s3cret") && !raw.contains("wrong"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(s.root.join("data/audit.log")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn deleting_switches_off_by_itself_after_30_minutes() {
+        let s = server("del-window", record_only);
+        assert_eq!(s.enable().status, 200);
+        let (a, minutes) = (s.id_of("a.mkv"), |m: u64| *s.skew.lock().unwrap() = Duration::from_secs(m * 60));
+        minutes(29);
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!(st["delete_active"], true);
+        assert!(st["delete_remaining"].as_u64().unwrap() <= 60);
+        assert_eq!(s.check(&s.scan, a).status, 200);
+        minutes(31);
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!((&st["delete_active"], &st["delete_remaining"]), (&json!(false), &json!(0)));
+        assert_eq!(s.check(&s.scan, a).status, 403);
+        assert_eq!(s.delete(&s.scan, a, json!({})).status, 403);
+        assert!(recorded(&s.root).is_empty());
+        // switching on again starts a new window
+        assert_eq!(s.enable().status, 200);
+        assert_eq!(body(&get(&s.app, "/api/status", &[]))["delete_active"], true);
+    }
+
+    #[test]
+    fn a_wrong_password_counts_toward_the_lock() {
+        let s = server("del-lock", record_only);
+        let wrong = || post(&s.app, "/api/delete-enable", json!({ "password": "nope", "understood": true, "drive": USB1 })).status;
+        let codes: Vec<u16> = (0..7).map(|_| wrong()).collect();
+        assert_eq!(codes, [403, 403, 403, 403, 403, 429, 429]);
+        // even the right one is refused while locked
+        assert_eq!(s.enable().status, 429);
+        assert_eq!(body(&get(&s.app, "/api/status", &[]))["delete_active"], false);
+    }
+
+    #[test]
+    fn a_file_deletes_after_its_path_was_typed_and_leaves_the_index() {
+        let s = server("del-file", record_only);
+        assert_eq!(s.enable().status, 200);
+        let a = s.id_of("a.mkv");
+        let c = body(&s.check(&s.scan, a));
+        assert_eq!((&c["allowed"], &c["needs_password"], &c["recycle_available"]), (&json!(true), &json!(false), &json!(true)));
+        assert_eq!(c["path"], "/volumeUSB1/usbshare1-1/Media/films/a.mkv");
+        assert_eq!((&c["files"], &c["dir"]), (&json!(1), &json!(false)));
+        assert!(c["bytes"].as_u64().unwrap() >= 40_000 && c["frees"].as_u64().unwrap() >= 40_000);
+        assert!(c["paths"][0].as_str().unwrap().ends_with("/host/volumeUSB1/usbshare1-1/Media/films/a.mkv"));
+        let (token, path) = (c["token"].as_str().unwrap().to_string(), c["path"].as_str().unwrap().to_string());
+        let req = |token: &str, confirm: &str| json!({ "scan": s.scan, "node": a, "token": token, "confirm_path": confirm });
+
+        // the path must be typed in full and exactly
+        for wrong in ["", "a.mkv", "/Media/films/a.mkv", &format!("{path} "), &path.to_lowercase(), &format!("{path}/"), "DELETE"] {
+            assert_eq!(post(&s.app, "/api/delete", req(&token, wrong)).status, 400, "{wrong:?}");
+        }
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": s.scan, "node": a, "token": token })).status, 400);
+        // a request made against another scan, or without the token the dialog was given, is refused
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": "12345", "node": a, "token": token, "confirm_path": path })).status, 409);
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": s.scan, "node": a, "confirm_path": path })).status, 409);
+        assert_eq!(post(&s.app, "/api/delete", req("0000000000000000", &path)).status, 409);
+        // the token of one item does not delete another
+        let b = s.id_of("b.mkv");
+        let other = json!({ "scan": s.scan, "node": b, "token": token, "confirm_path": path.replace("a.mkv", "b.mkv") });
+        assert_eq!(post(&s.app, "/api/delete", other).status, 409);
+        assert!(recorded(&s.root).is_empty());
+
+        let before = body(&get(&s.app, "/api/status", &[]))["scan"]["files"].as_u64().unwrap();
+        let r = s.delete(&s.scan, a, json!({}));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body(&r)["started"], true);
+        assert_eq!(recorded(&s.root), [("/host/volumeUSB1/usbshare1-1/Media/films/a.mkv".to_string(), false)]);
+        let st = body(&get(&s.app, "/api/status", &[]));
         assert_eq!(st["deleting"]["error"], Value::Null);
         assert_eq!(st["scan"]["files"].as_u64().unwrap(), before - 1);
-        assert_eq!(body(&get(&app, "/api/search", &[("q", "a.mkv")]))["total"], 0);
-        let films = id_of(&app, "films");
-        let kids = body(&get(&app, "/api/children", &[("node", &films.to_string())]));
-        assert_eq!(kids["total"], 1);
-        assert_eq!(kids["items"][0]["name"], "b.mkv");
-        assert_eq!(body(&get(&app, "/api/node", &[("id", &films.to_string())]))["node"]["children"], 1);
-        assert_eq!(get(&app, "/api/node", &[("id", &a.to_string())]).status, 400);
+        assert_eq!(body(&get(&s.app, "/api/search", &[("q", "a.mkv")]))["total"], 0);
+        let films = s.id_of("films");
+        let kids = body(&get(&s.app, "/api/children", &[("node", &films.to_string())]));
+        assert_eq!((&kids["total"], &kids["items"][0]["name"]), (&json!(1), &json!("b.mkv")));
+        assert_eq!(get(&s.app, "/api/node", &[("id", &a.to_string())]).status, 400);
         // a second request for the same item is refused, not repeated
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan, "node": a, "token": token })).status, 403);
-        assert_eq!(recorded(&root).len(), 1);
+        assert_eq!(post(&s.app, "/api/delete", req(&token, &path)).status, 403);
+        assert_eq!(recorded(&s.root).len(), 1);
+
+        // the audit log has the start and the end, and the refusals
+        let log = s.audit();
+        let mine: Vec<&Vec<String>> = log.iter().filter(|l| l[2] == "delete").collect();
+        assert!(mine.iter().filter(|l| l[6].starts_with("refused: ")).count() >= 9);
+        let started = mine.iter().find(|l| l[6] == "started").unwrap();
+        assert_eq!((started[1].as_str(), started[3].as_str(), started[4].as_str()), ("alice", path.as_str(), "1"));
+        assert!(started[5].parse::<u64>().unwrap() >= 40_000);
+        assert!(started[0].ends_with('Z') && started[0].len() == 20);
+        assert!(mine.iter().any(|l| l[6] == "ok"));
+        assert_eq!(log.iter().filter(|l| l.len() != 7).count(), 0);
     }
 
     #[test]
-    fn whole_share_needs_the_word_typed_exactly() {
-        let (app, root, scan) = server("del-share", ON, record_only);
-        let media = id_of(&app, "Media");
-        let c = check(&app, &scan, media);
-        assert_eq!((c["allowed"].clone(), c["typed"].clone()), (json!(true), json!(true)));
-        assert_eq!(c["files"], 3);
-        for wrong in ["", "delete", "DELETE ", "yes"] {
-            assert_eq!(delete(&app, &scan, media, wrong).status, 400, "{wrong:?}");
-        }
-        assert!(recorded(&root).is_empty());
-        let r = delete(&app, &scan, media, "DELETE");
+    fn a_whole_share_needs_the_password_as_well() {
+        let s = server("del-share", record_only);
+        assert_eq!(s.enable().status, 200);
+        let media = s.id_of("Media");
+        let c = body(&s.check(&s.scan, media));
+        assert_eq!((&c["allowed"], &c["needs_password"], &c["files"]), (&json!(true), &json!(true), &json!(3)));
+        let path = c["path"].as_str().unwrap().to_string();
+        assert_eq!(path, "/volumeUSB1/usbshare1-1/Media");
+        // the path comes first: a wrong path is a typing mistake, not a failed password
+        assert_eq!(s.delete(&s.scan, media, json!({ "confirm_path": "Media", "password": "nope" })).status, 400);
+        assert_eq!(s.delete(&s.scan, media, json!({})).status, 403);
+        assert_eq!(s.delete(&s.scan, media, json!({ "password": "" })).status, 403);
+        assert_eq!(s.delete(&s.scan, media, json!({ "password": "nope" })).status, 403);
+        assert_eq!(s.delete(&s.scan, media, json!({ "password": PASSWORD.to_uppercase() })).status, 403);
+        assert!(recorded(&s.root).is_empty());
+        let r = s.delete(&s.scan, media, json!({ "password": PASSWORD }));
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        // only disk1 was scanned, so only disk1's copy is touched
-        assert_eq!(recorded(&root), [("/mnt/disk1/Media".to_string(), true)]);
+        assert_eq!(recorded(&s.root), [("/host/volumeUSB1/usbshare1-1/Media".to_string(), true)]);
+        // a file inside is not a share: no password
+        let docs = body(&s.check(&s.scan, s.id_of("readme.txt")));
+        assert_eq!(docs["needs_password"], false);
+        assert!(!std::fs::read_to_string(s.root.join("data/audit.log")).unwrap().contains(PASSWORD));
     }
 
     #[test]
-    fn large_items_need_typing_per_the_setting() {
-        let (app, root, scan) = server("del-big", "DELETE_ENABLED=\"yes\"\nTYPED_DELETE_GB=\"0\"\n", record_only);
-        let b = id_of(&app, "b.mkv");
-        assert_eq!(delete(&app, &scan, b, "").status, 400);
-        assert!(recorded(&root).is_empty());
-    }
-
-    #[test]
-    fn protected_and_root_items_are_refused() {
-        let (app, root, scan) = server("del-protected", ON, record_only);
-        for name in ["docker.img", "docker", "system"] {
-            let id = id_of(&app, name);
-            let r = delete(&app, &scan, id, "DELETE");
-            assert_eq!(r.status, 403, "{name}");
-            assert!(body(&r)["error"].as_str().unwrap().contains("protected"), "{name}");
-        }
-        assert_eq!(delete(&app, &scan, 0, "DELETE").status, 403);
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan, "node": 99_999_999u64 })).status, 400);
-        assert_eq!(post(&app, "/api/delete", json!({ "scan": scan })).status, 400);
-        assert!(recorded(&root).is_empty());
-    }
-
-    #[test]
-    fn override_allows_the_image_only_with_typing() {
-        let cfg = "DELETE_ENABLED=\"yes\"\nALLOW_PROTECTED=\"yes\"\n";
-        let (app, root, scan) = server("del-override", cfg, record_only);
-        let img = id_of(&app, "docker.img");
-        assert_eq!(delete(&app, &scan, img, "").status, 400);
-        assert!(recorded(&root).is_empty());
-        assert_eq!(delete(&app, &scan, img, "DELETE").status, 200);
-        assert_eq!(recorded(&root).len(), 1);
+    fn blocked_items_are_refused_and_logged() {
+        let s = server("del-blocked", record_only);
+        assert_eq!(s.enable().status, 200);
+        let reason = |scan: &str, id: u64| {
+            let r = s.delete(scan, id, json!({ "password": PASSWORD }));
+            assert_eq!(r.status, 403, "{id}: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(body(&s.check(scan, id))["allowed"], false);
+            body(&r)["error"].as_str().unwrap().to_string()
+        };
+        // the top of the scan
+        assert!(reason(&s.scan, 0).contains("top of the scan"));
+        // Synology's own folders, once the scan shows them
+        let with_system = s.scan_of("ext:volumeUSB1/usbshare1-1", true);
+        assert!(reason(&with_system, s.id_of("@eaDir")).contains("system folders"));
+        assert!(reason(&with_system, s.id_of("thumb")).contains("system folders"));
+        // a drive that is not in IX_DELETE_ROOTS
+        let sata = s.scan_of("ext:volumeSATA1/satashare1-1", false);
+        assert!(reason(&sata, s.id_of("z.mkv")).contains("IX_DELETE_ROOTS"));
+        // a drive mounted read-only
+        let usb3 = s.scan_of("ext:volumeUSB3/usbshare3-1", false);
+        assert!(reason(&usb3, s.id_of("y.mkv")).contains("read-only"));
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": usb3, "node": 99_999_999u64 })).status, 400);
+        assert_eq!(post(&s.app, "/api/delete", json!({ "scan": usb3 })).status, 400);
+        assert!(recorded(&s.root).is_empty());
+        let log = s.audit();
+        assert!(log.iter().filter(|l| l[2] == "delete" && l[6].contains("read-only")).count() >= 1);
+        assert!(log.iter().filter(|l| l[2] == "delete").all(|l| l[6].starts_with("refused: ")));
     }
 
     #[test]
     fn anything_changed_since_the_scan_is_refused() {
-        let (app, root, scan) = server("del-changed", ON, record_only);
+        let s = server("del-changed", record_only);
+        assert_eq!(s.enable().status, 200);
         // a file appears in a folder after the scan: the user never saw it
-        write(&root.join("mnt/disk1/Media/old/new-and-unseen.mkv"), 123);
-        let old = id_of(&app, "old");
-        let r = delete(&app, &scan, old, "");
+        write(&s.host("volumeUSB1/usbshare1-1/Media/old/new-and-unseen.mkv"), 123);
+        let r = s.delete(&s.scan, s.id_of("old"), json!({}));
         assert_eq!(r.status, 409);
         assert!(body(&r)["error"].as_str().unwrap().contains("1 files then, 2 now"));
         // a file grows after the scan
-        write(&root.join("mnt/disk1/Media/films/b.mkv"), 20_001);
-        assert_eq!(delete(&app, &scan, id_of(&app, "b.mkv"), "").status, 409);
-        assert!(recorded(&root).is_empty());
-    }
-
-    #[test]
-    fn same_count_but_different_content_is_refused() {
-        let (app, root, scan) = server("del-swapped", ON, record_only);
-        // One file out, one file in: the count is unchanged, the content is not.
-        // (Renaming stands in for "replaced by something else".)
-        std::fs::rename(root.join("mnt/disk1/Media/old/c.mkv"), root.join("mnt/disk1/Media/old/upgraded.mkv")).unwrap();
-        let old = id_of(&app, "old");
-        let c = check(&app, &scan, old);
-        assert_eq!(c["allowed"], false);
-        assert!(c["reason"].as_str().unwrap().contains("changed since it was scanned"), "{c}");
+        write(&s.host("volumeUSB1/usbshare1-1/Media/films/b.mkv"), 20_001);
+        assert_eq!(s.delete(&s.scan, s.id_of("b.mkv"), json!({})).status, 409);
         // the same file rewritten in place with the same length
-        write(&root.join("mnt/disk1/Media/films/a.mkv"), 40_000);
-        assert_eq!(delete(&app, &scan, id_of(&app, "a.mkv"), "").status, 409);
-        assert!(recorded(&root).is_empty());
+        write(&s.host("volumeUSB1/usbshare1-1/Media/films/a.mkv"), 40_000);
+        assert_eq!(s.delete(&s.scan, s.id_of("a.mkv"), json!({})).status, 409);
+        assert!(recorded(&s.root).is_empty());
     }
 
     #[test]
     fn a_folder_that_became_a_link_is_refused() {
-        let (app, root, scan) = server("del-link", ON, record_only);
+        let s = server("del-link", record_only);
+        assert_eq!(s.enable().status, 200);
         let elsewhere = fixture("del-link-elsewhere");
         write(&elsewhere.join("c.mkv"), 5_000);
         // `old` is moved away and replaced by a link to another folder holding a look-alike.
-        std::fs::rename(root.join("mnt/disk1/Media/old"), root.join("mnt/disk1/Media/old-moved")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, root.join("mnt/disk1/Media/old")).unwrap();
-        let c = id_of(&app, "c.mkv");
-        let r = delete(&app, &scan, c, "");
+        let media = s.host("volumeUSB1/usbshare1-1/Media");
+        std::fs::rename(media.join("old"), media.join("old-moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, media.join("old")).unwrap();
+        let r = s.delete(&s.scan, s.id_of("c.mkv"), json!({}));
         assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
         assert!(body(&r)["error"].as_str().unwrap().contains("through a link"));
-        assert!(recorded(&root).is_empty());
+        assert!(recorded(&s.root).is_empty());
         assert!(elsewhere.join("c.mkv").exists());
     }
 
     #[test]
     fn a_failed_delete_reports_and_keeps_the_index() {
-        let (app, _root, scan) = server("del-fails", ON, always_fails);
-        let a = id_of(&app, "a.mkv");
-        assert_eq!(delete(&app, &scan, a, "").status, 200);
-        let st = body(&get(&app, "/api/status", &[]));
+        let s = server("del-fails", always_fails);
+        assert_eq!(s.enable().status, 200);
+        assert_eq!(s.delete(&s.scan, s.id_of("a.mkv"), json!({})).status, 200);
+        let st = body(&get(&s.app, "/api/status", &[]));
         assert!(st["deleting"]["error"].as_str().unwrap().contains("refresh the scan"));
-        assert_eq!(body(&get(&app, "/api/search", &[("q", "a.mkv")]))["total"], 1);
+        assert_eq!(body(&get(&s.app, "/api/search", &[("q", "a.mkv")]))["total"], 1);
+        let log = s.audit();
+        assert!(log.iter().any(|l| l[2] == "delete" && l[6].starts_with("failed: Could not delete")));
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_the_audit_log_cannot_be_written() {
+        let s = server("del-nolog", record_only);
+        // a folder where the file should be: appending to it fails
+        std::fs::create_dir(s.root.join("data/audit.log")).unwrap();
+        // switching on is refused, so a log that cannot be written never gets that far ...
+        assert_eq!(s.enable().status, 500);
+        assert_eq!(body(&get(&s.app, "/api/status", &[]))["delete_active"], false);
+        // ... and even with the window open (as if the log had broken afterwards) nothing is deleted
+        *s.app.delete_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(600));
+        let a = s.id_of("a.mkv");
+        let r = s.delete(&s.scan, a, json!({}));
+        assert_eq!(r.status, 500, "{}", String::from_utf8_lossy(&r.body));
+        assert!(body(&r)["error"].as_str().unwrap().contains("audit log"));
+        assert!(recorded(&s.root).is_empty());
+        assert_eq!(body(&get(&s.app, "/api/status", &[]))["deleting"]["active"], false);
+        assert_eq!(body(&get(&s.app, "/api/search", &[("q", "a.mkv")]))["total"], 1);
+        // no data folder at all: same
+        let none = server("del-nodata", record_only);
+        let app = {
+            let mut app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
+                synology: Some(crate::platform::Synology { host_root: none.root.join("host"), mountinfo: none.root.join("mountinfo"),
+                    delete_roots: vec![none.host("volumeUSB1/usbshare1-1").as_os_str().as_bytes().to_vec()] }) },
+                Store::Off, Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new));
+            Arc::get_mut(&mut app).unwrap().remover = record_only;
+            app
+        };
+        assert_eq!(post(&app, "/api/delete-enable", json!({ "password": PASSWORD, "understood": true, "drive": USB1 })).status, 500);
+    }
+
+    #[test]
+    fn items_can_be_moved_to_the_recycle_bin_instead() {
+        let s = server("del-recycle", record_only);
+        assert_eq!(s.enable().status, 200);
+        let (c, old_stuff) = (s.id_of("c.mkv"), s.id_of("old-stuff.txt"));
+        // what is in the bin already cannot be moved into it
+        assert_eq!(body(&s.check(&s.scan, old_stuff))["recycle_available"], false);
+        let check = body(&s.check(&s.scan, c));
+        assert_eq!(check["recycle_available"], true);
+        // a recycle request is never turned into a real delete
+        let before = s.host("volumeUSB1/usbshare1-1/Media/old/c.mkv");
+        let r = s.delete(&s.scan, old_stuff, json!({ "recycle": true }));
+        assert_eq!(r.status, 400);
+        assert!(body(&r)["error"].as_str().unwrap().contains("Nothing was changed"));
+        assert!(recorded(&s.root).is_empty());
+
+        let r = s.delete(&s.scan, c, json!({ "recycle": true }));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body(&r)["recycle"], true);
+        assert!(!before.exists(), "moved away");
+        let moved = s.host("volumeUSB1/usbshare1-1/#recycle/Media/old/c.mkv");
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 5_000);
+        assert!(recorded(&s.root).is_empty(), "nothing was unlinked");
+        let st = body(&get(&s.app, "/api/status", &[]));
+        assert_eq!(st["deleting"]["error"], Value::Null);
+        assert_eq!(body(&get(&s.app, "/api/search", &[("q", "c.mkv")]))["total"], 0);
+        assert!(s.audit().iter().any(|l| l[2] == "recycle" && l[6] == "ok" && l[3] == "/volumeUSB1/usbshare1-1/Media/old/c.mkv"));
+
+        // a share without #recycle: no bin offered, no move, no delete
+        let usb2 = s.scan_of("ext:volumeUSB2/usbshare2-1", false);
+        let x = s.id_of("x.mkv");
+        assert_eq!(body(&s.check(&usb2, x))["recycle_available"], false);
+        let r = s.delete(&usb2, x, json!({ "recycle": true }));
+        assert_eq!(r.status, 400);
+        assert!(s.host("volumeUSB2/usbshare2-1/Media/x.mkv").exists());
+        assert!(recorded(&s.root).is_empty());
+        assert!(s.audit().iter().any(|l| l[2] == "recycle" && l[6].starts_with("refused: ")));
+    }
+
+    #[test]
+    fn audit_lines_are_one_record_each() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(iso_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(clean("a\nb\tc\r"), "a?b?c?");
     }
 
     /// A NAS with a volume and one external drive that is then unplugged (its mount entry
@@ -1087,9 +1571,9 @@ mod tests {
         let usb = format!("2 0 0:2 / {h}/volumeUSB1/usbshare1-1 rw - ext4 /dev/usb1p1 rw\n");
         let table = root.join("mountinfo");
         std::fs::write(&table, format!("{volume}{usb}")).unwrap();
-        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(),
-                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table.clone() }) };
-        let app = App::new(platform, Store::Dir(fixture("api-nas-store")));
+        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
+                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table.clone(), delete_roots: vec![] }) };
+        let app = App::new(platform, Store::Dir(fixture("api-nas-store")), None);
         let targets = |app: &Arc<App>| body(&get(app, "/api/targets", &[]))["targets"].as_array().unwrap().clone();
         let find = |t: &[Value], id: &str| t.iter().find(|x| x["id"] == id).cloned();
         let scan = |id: &str| {

@@ -1,10 +1,20 @@
 # InventoryX für Synology
 
-*Disk-usage treemap for Synology NAS, running as a container. Documentation is in German; the web UI will be German and English.*
+*Disk-usage treemap for Synology NAS, running as a container. Documentation is in German; the web UI is German and English.*
 
 Zeigt, was auf deiner Synology Platz belegt. Jede Datei ist ein Rechteck, dessen Fläche der belegte Platz ist, und die Farbe zeigt die Dateiart. Große Brocken fallen sofort auf. Die Darstellung folgt [Disk Inventory X](https://www.derlien.com/) von Tjark Derlien: Ordnerbaum, Cushion-Treemap und Dateiarten-Liste, die gegenseitig verknüpft sind.
 
-> **Status: in Entwicklung.** Der Code stammt noch zum großen Teil vom Ausgangsprojekt und läuft bisher nur unter Unraid. Die Synology-Anpassung ist geplant, siehe [`PLAN.md`](PLAN.md). Der Stand der Arbeit steht im [`CHANGELOG.md`](CHANGELOG.md). Alles, was unter „Ziele“ steht, ist **noch nicht fertig**.
+> **Status: in Entwicklung, auf der NAS noch kaum erprobt.** Der Code für Synology ist geschrieben und besteht seine automatischen Tests (auf dem Mac). Auf einer echten NAS ist er erst in Teilen gelaufen. Der Stand steht im [`CHANGELOG.md`](CHANGELOG.md), die Planung in [`PLAN.md`](PLAN.md).
+
+> ## ⚠️ Löschen ist NICHT GETESTET
+>
+> Die Funktion zum **Löschen von Dateien und Ordnern** ist neu und wurde **noch nie an echten Daten ausprobiert**. Sie hat nur automatische Tests, die nichts wirklich löschen. Gelöschtes ist **endgültig weg**, es sei denn, du wählst den Papierkorb `#recycle`.
+>
+> - Das Löschen ist **standardmäßig aus** und ohne Zutun nicht erreichbar: Die Standard-Compose-Datei hängt alle Laufwerke nur lesend (`:ro`) ein, gibt dem Container keine Schreibrechte und lässt `IX_DELETE_ROOTS` leer.
+> - **Nicht einschalten**, solange es nicht an einem Testordner geprüft wurde, und nie zuerst an Daten ohne Sicherung.
+> - Wer es trotzdem testen will: nur mit einem eigens angelegten Testordner, einer eigenen Compose-Datei und einer Sicherung. Siehe „Löschen (ungetestet)“ unten.
+>
+> Die Software kommt ohne jede Gewähr, siehe [`LICENSE`](LICENSE).
 
 ## Herkunft
 
@@ -22,10 +32,10 @@ Ausgangsprojekt und Dank:
 - **Läuft als Container** auf einer Synology mit DSM 7 (Container Manager). Gebaut wird direkt dort, ohne externe CI.
 - **Laufwerke automatisch**: interne Volumes, Shared Folders sowie externe USB- und eSATA-Laufwerke erscheinen als Scan-Ziele. Zuletzt gesehene externe Laufwerke bleiben mit ihrem letzten Scan sichtbar.
 - **Hardlinks korrekt**: Backups mit `rsync --link-dest` werden nachvollziehbar dargestellt, mit stabilen Größen, der Link-Anzahl und der Angabe, wie viel Platz das Löschen eines Ordners tatsächlich freigibt.
-- **Nur lesend** als Standard. Löschen ist aus und lässt sich nur im UI einschalten, mit Passwort, Bestätigung und Eingabe des vollständigen Pfads.
+- **Nur lesend** als Standard. Löschen ist aus (**ungetestet**, siehe Warnung oben) und braucht Konfiguration, Passwort, Bestätigung und die Eingabe des vollständigen Pfads.
 - **Synology-Ordner** wie `@eaDir` und `#snapshot` sind ausgeblendet, `#recycle` wird mitgezählt.
 - **Deutsch und Englisch** in der Oberfläche.
-- **Geschützt** durch Anmeldung (Basic Auth), gedacht für den Betrieb hinter dem DSM-Reverse-Proxy mit HTTPS.
+- **Anmeldung** (Basic Auth) ist optional. Vorgabe ist **aus**, das genügt für den Betrieb im eigenen Netz mit nur lesend eingehängten Laufwerken. Wer die Seite über den DSM-Reverse-Proxy mit HTTPS erreichbar macht, schaltet sie ein. Mit Löschen ist sie Pflicht.
 
 Was das Ausgangsprojekt schon kann und hier erhalten bleibt:
 
@@ -37,7 +47,44 @@ Was das Ausgangsprojekt schon kann und hier erhalten bleibt:
 
 ## Installation auf der Synology
 
-Noch nicht verfügbar. Geplant ist ein Projekt im Container Manager, das aus diesem Repository baut. Der Ablauf steht in [`PLAN.md`](PLAN.md), Abschnitt „Container und Build“. Die fertige Anleitung kommt, sobald der erste lauffähige Stand vorliegt.
+Ein Projekt im Container Manager baut das Image direkt auf der NAS aus diesem Repository (Dockerfile auf Basis von Red Hat UBI 9) und führt dabei `cargo test` aus. Schlägt ein Test fehl, schlägt der Build fehl. Die Quellen liegen auf der NAS unter `/volume1/docker/inventoryx`, wie sie dorthin kommen, steht unten.
+
+### Konfiguration (`.env`)
+
+Die Datei `.env` liegt neben `docker-compose.yml` auf der NAS und gehört **nicht** ins Repository. Die Vorlage ist [`.env.example`](.env.example). Mit der Vorlage läuft der Server **ohne Anmeldung**.
+
+| Variable | Bedeutung | Vorgabe |
+| --- | --- | --- |
+| `IX_AUTH` | `off`: keine Anmeldung. `on`: Anmeldung verlangen. Leer: aus, solange kein `IX_USER` gesetzt ist, sonst an. **`off` geht nur, solange alles nur lesend eingehängt ist**: mit `IX_DELETE_ROOTS` startet der Server dann nicht. | `off` (in der Vorlage) |
+| `IX_USER`, `IX_PASSWORD` | Anmeldung (HTTP Basic Auth). Nur beide zusammen. | nicht gesetzt |
+| `IX_ALLOWED_HOSTS` | Namen, unter denen die Seite erreichbar ist (ohne Port). Ist die Liste gesetzt, werden andere Host-Header mit „Bad request“ abgewiesen. Im Zweifel leer lassen oder auskommentieren. | leer |
+| `IX_DELETE_ROOTS` | **Ungetestet.** Ordner, in denen gelöscht werden darf. Erzwingt die Anmeldung. | leer (kein Löschen) |
+
+Ohne Anmeldung sieht jeder, der den Port erreicht, die Datei- und Ordnernamen deiner Laufwerke. Den Port deshalb nicht ins Internet weiterleiten. HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy); ohne HTTPS gehen Benutzername und Passwort im Klartext durchs Netz.
+
+### Änderungen an der `.env`: Neustart genügt
+
+Das Programm liest die `.env` bei **jedem Start selbst** (der Projektordner ist dafür nur lesend unter `/config` eingehängt). Nach einer Änderung also den Container **neu starten**, ein Neu-Erstellen ist nicht nötig. Das Protokoll nennt beim Start die gelesene Datei und die Namen der Einstellungen (nie die Werte). Fehlt die Datei, gelten die Vorgaben (keine Anmeldung, kein Löschen). Nur Änderungen an `docker-compose.yml` selbst (Volumes, Ports, Capabilities) brauchen „Neu erstellen“.
+
+### Aktualisieren
+
+1. Neuen Stand auf die NAS bringen (per `git pull` auf der NAS oder per `rsync`, siehe unten).
+2. `.env` prüfen. Neue Einträge sind optional, die alten Werte gelten weiter: Steht dort noch `IX_USER`, bleibt die Anmeldung an. Soll sie aus sein, `IX_AUTH=off` ergänzen. Die neue `docker-compose.yml` hängt den Projektordner als `/config` ein; sie muss dafür neu erstellt werden (einmalig).
+3. Im Container Manager das Projekt neu erstellen (Aktion → Erstellen bzw. Neu erstellen), damit das Image neu gebaut wird.
+4. **Gespeicherte Scans in `data/`** aus älteren Ständen werden nicht mehr gelesen (neues Dateiformat) und müssen neu gescannt werden. Das ist kein Fehler.
+5. Der Index braucht etwa ein Drittel mehr Arbeitsspeicher als früher (64 statt 48 Byte je Datei oder Ordner). Bei sehr vielen Dateien den Speicher beobachten.
+
+### Löschen (ungetestet)
+
+Nur für Mutige und nur an Testdaten. Ablauf, soweit im Code umgesetzt:
+
+1. Eigene Compose-Datei, in der **genau ein** Testordner ohne `:ro` eingehängt ist und der Container zusätzlich die Capabilities `DAC_OVERRIDE` und `FOWNER` hat.
+2. `IX_DELETE_ROOTS` auf den Pfad dieses Ordners im Container setzen und `IX_USER`/`IX_PASSWORD` eintragen (`IX_AUTH=off` entfernen).
+3. In der Oberfläche „Löschen aktivieren“: Passwort, Haken, Name des Laufwerks. Die Freigabe gilt 30 Minuten.
+4. Beim Löschen den vollständigen Pfad eintippen, bei ganzen Shares zusätzlich das Passwort. Optional nach `#recycle` verschieben.
+5. Jede Aktion steht in `/data/audit.log`. Kann das Log nicht geschrieben werden, wird nicht gelöscht.
+
+Fehler und Erfahrungen bitte melden, bevor sich jemand darauf verlässt.
 
 ### Aktuellen Stand per `rsync` auf die NAS kopieren
 
@@ -63,7 +110,7 @@ rsync -avR --delete --exclude .DS_Store \
 - `-R` behält die Ordnerstruktur, `--delete` entfernt auf der NAS Dateien in `src/` und `web/`, die es lokal nicht mehr gibt. Andere Dateien im Zielordner (`.env`, `data/`) bleiben unberührt, weil sie nicht in der Quellliste stehen.
 - Mit `-n` (Trockenlauf) zeigt der Befehl vorher an, was sich ändern würde.
 - Beim ersten Mal den Ordner anlegen: `ssh <benutzer>@<nas> 'mkdir -p /volume1/docker/inventoryx/data'`.
-- Die `.env` mit `IX_USER` und `IX_PASSWORD` wird **nicht** mitkopiert. Einmalig aus der Vorlage anlegen: `rsync .env.example <benutzer>@<nas>:/volume1/docker/inventoryx/.env`, dann auf der NAS die Werte eintragen.
+- Die `.env` wird **nicht** mitkopiert (Vorlage: [`.env.example`](.env.example), Abschnitt „Konfiguration“). Einmalig aus der Vorlage anlegen: `rsync .env.example <benutzer>@<nas>:/volume1/docker/inventoryx/.env`, dann auf der NAS die Werte eintragen.
 - Danach im Container Manager das Projekt neu bauen und starten (Aktion → Erstellen bzw. Neu erstellen). Der Build führt `cargo test` aus und schlägt bei einem Fehler fehl.
 
 ## Entwicklung
@@ -81,7 +128,7 @@ cargo test           # alle Tests
 cargo run -- serve   # lokaler Server auf http://127.0.0.1:7878
 ```
 
-`cargo run -- serve` funktioniert auf jedem Unix-System und scannt dort beliebige Ordner, solange noch kein Synology-Modus vorhanden ist. Hinweise für die Arbeit am Code, auch für KI-Agenten, stehen in [`agent.md`](agent.md).
+`cargo run -- serve` funktioniert auf jedem Unix-System und scannt dort beliebige Ordner. Der Synology-Modus (Laufwerksliste) schaltet sich nur mit `IX_HOST_ROOT` ein. Hinweise für die Arbeit am Code, auch für KI-Agenten, stehen in [`agent.md`](agent.md).
 
 ## Lizenz
 

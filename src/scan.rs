@@ -393,17 +393,23 @@ fn statvfs(path: &[u8]) -> Option<(u64, u64)> {
     Some((s.f_blocks as u64 * unit, s.f_bavail as u64 * unit))
 }
 
-/// Every mount point on this machine (empty where the kernel's table cannot be read).
 /// Whether any of `paths` is on a filesystem of type `fs` (as named in the mount table).
 pub fn any_on_filesystem<'a>(paths: impl Iterator<Item = &'a [u8]>, fs: &str) -> bool {
     let policy = MountPolicy::load();
     paths.into_iter().any(|p| policy.fs_of(p).1 == fs)
 }
 
-pub fn mount_points() -> Vec<Vec<u8>> { MountPolicy::load().mounts.into_keys().collect() }
-
 /// Total and available bytes of the filesystem holding `path`.
 pub fn fs_space(path: &[u8]) -> (u64, u64) { statvfs(path).unwrap_or((0, 0)) }
+
+/// Whether the filesystem holding `path` is mounted read-only (`ST_RDONLY`). A filesystem
+/// that cannot be asked counts as read-only.
+pub fn is_read_only(path: &[u8]) -> bool {
+    let Ok(c) = std::ffi::CString::new(path) else { return true };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 { return true; }
+    s.f_flag as u64 & libc::ST_RDONLY as u64 != 0
+}
 
 /// Bytes and inodes in use on the filesystem holding `path` (inodes are 0 where the
 /// filesystem does not count them, as on btrfs).
@@ -868,6 +874,85 @@ mod tests {
         assert_eq!(l, 3_000);
         assert_eq!(ix.freed(0).0, 7_000);
         assert_eq!(ix.freed(find(&ix, 0, b"b-shared").unwrap()).0, 0);
+    }
+
+    #[test]
+    fn removing_the_counting_link_moves_the_count_to_the_remaining_link() {
+        let root = fixture("hl-remove");
+        write(&root.join("a/f"), 8_000);
+        write(&root.join("a/own"), 100);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a/f"), root.join("b/f")).unwrap();
+        std::fs::hard_link(root.join("a/f"), root.join("c-f")).unwrap();
+        let mut ix = scan_paths(&[&root]);
+        let (a, b) = (find(&ix, 0, b"a").unwrap(), find(&ix, 0, b"b").unwrap());
+        let (af, bf, cf) = (find(&ix, a, b"f").unwrap(), find(&ix, b, b"f").unwrap(), find(&ix, 0, b"c-f").unwrap());
+        assert_eq!(ix.nodes[af as usize].flags & F_HARDLINK_DUP, 0, "a/f counts first");
+        let phys = ix.nodes[af as usize].physical;
+        let free = ix.fs_free;
+        ix.mark_removed(af);
+        // the link in `b` (next in path order) counts now, `b` and the root keep the file in their totals
+        let n = &ix.nodes[bf as usize];
+        assert_eq!((n.logical, n.physical, n.flags & F_HARDLINK_DUP, n.nlink), (8_000, phys, 0, 2));
+        assert_eq!(ix.nodes[b as usize].logical, 8_000);
+        assert_eq!((ix.nodes[0].full_logical, ix.nodes[0].files), (16_100, 3));
+        assert!(ix.nodes[cf as usize].flags & F_HARDLINK_DUP != 0 && ix.nodes[cf as usize].logical == 0);
+        assert_eq!(ix.nodes[0].logical, 8_100);
+        assert_eq!(ix.nodes[a as usize].logical, 100);
+        assert_eq!(ix.fs_free, free, "the file is still on disk through its other links");
+        // the table agrees: two links left, and they free their space only when both go
+        assert!(ix.link_group(bf).iter().all(|r| r.nlink == 2));
+        assert_eq!(ix.freed(bf).1, 0);
+        ix.mark_removed(cf);
+        assert_eq!(ix.nodes[0].logical, 8_100);
+        assert_eq!(ix.nodes[bf as usize].nlink, 1);
+        assert_eq!(ix.freed(bf).1, phys, "the last link frees the space");
+        let (before, gain) = (ix.fs_free, ix.freed(b).1);
+        ix.mark_removed(b);
+        assert_eq!(ix.nodes[0].logical, 100);
+        assert_eq!((ix.nodes[0].full_logical, ix.nodes[0].files), (100, 1));
+        assert_eq!(ix.fs_free, (before + gain).min(ix.fs_total));
+    }
+
+    #[test]
+    fn removing_a_link_that_does_not_count_changes_nothing_but_the_link_count() {
+        let root = fixture("hl-remove-dup");
+        write(&root.join("a/f"), 8_000);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a/f"), root.join("b/f")).unwrap();
+        let mut ix = scan_paths(&[&root]);
+        let (a, b) = (find(&ix, 0, b"a").unwrap(), find(&ix, 0, b"b").unwrap());
+        let (af, bf) = (find(&ix, a, b"f").unwrap(), find(&ix, b, b"f").unwrap());
+        let (logical, free) = (ix.nodes[0].logical, ix.fs_free);
+        ix.mark_removed(bf);
+        assert_eq!((ix.nodes[0].logical, ix.fs_free), (logical, free));
+        assert_eq!((ix.nodes[0].full_logical, ix.nodes[0].files), (8_000, 1));
+        assert_eq!((ix.nodes[af as usize].nlink, ix.nodes[af as usize].flags & F_HARDLINK_DUP), (1, 0));
+        assert_eq!(ix.freed(af).1, ix.nodes[af as usize].physical);
+    }
+
+    #[test]
+    fn removing_a_folder_with_several_linked_files_hands_each_over() {
+        let root = fixture("hl-remove-dir");
+        write(&root.join("a/x"), 3_000);
+        write(&root.join("a/y"), 5_000);
+        write(&root.join("a/z"), 700);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a/x"), root.join("b/x")).unwrap();
+        std::fs::hard_link(root.join("a/y"), root.join("b/y")).unwrap();
+        let mut ix = scan_paths(&[&root]);
+        let (a, b) = (find(&ix, 0, b"a").unwrap(), find(&ix, 0, b"b").unwrap());
+        let total = ix.nodes[0].logical;
+        assert_eq!(total, 8_700);
+        ix.mark_removed(a);
+        // x and y are still on disk in b, so they still count; only z is gone
+        assert_eq!(ix.nodes[0].logical, 8_000);
+        assert_eq!(ix.nodes[b as usize].logical, 8_000);
+        assert_eq!((ix.nodes[0].full_logical, ix.nodes[0].files), (8_000, 2));
+        for name in [b"x", b"y"] {
+            let n = &ix.nodes[find(&ix, b, name).unwrap() as usize];
+            assert_eq!((n.flags & F_HARDLINK_DUP, n.nlink), (0, 1));
+        }
     }
 
     #[test]

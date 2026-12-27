@@ -33,12 +33,15 @@ impl Auth {
     }
 
     /// The login from the environment: `switch` is IX_AUTH, `delete_roots` tells whether
-    /// IX_DELETE_ROOTS names anything. Returns the login and whether it was switched off on purpose.
-    /// `IX_AUTH=off` is only allowed while nothing can be deleted: deleting always needs the login.
+    /// IX_DELETE_ROOTS names anything. Returns the login and whether there is none on purpose.
+    /// Without IX_AUTH the login is off unless a user or password is set (or deleting is
+    /// configured, which then needs it). `IX_AUTH=off` is only allowed while nothing can be
+    /// deleted: deleting always needs the login.
     pub fn setup(switch: Option<&str>, user: Option<String>, password: Option<String>, delete_roots: bool)
         -> Result<(Option<Auth>, bool), String> {
         let off = match switch.map(str::to_ascii_lowercase).as_deref() {
-            None | Some("on") => false,
+            None => user.is_none() && password.is_none() && !delete_roots,
+            Some("on") => false,
             Some("off") => true,
             Some(other) => return Err(format!("IX_AUTH must be on or off, not \"{other}\"")),
         };
@@ -59,11 +62,24 @@ impl Auth {
 
     pub fn check(&self, authorization: &str) -> Verdict { self.check_at(authorization, Instant::now()) }
 
+    /// The name of the one user, for the audit log.
+    pub fn user(&self) -> String { String::from_utf8_lossy(&self.user).into_owned() }
+
+    /// Checks a password typed again (to switch deleting on, or to delete a whole share), in
+    /// constant time. A wrong one counts toward the same lock as a wrong login.
+    pub fn check_password(&self, password: &str) -> Verdict {
+        self.attempt(Instant::now(), || ct_eq(password.as_bytes(), &self.password))
+    }
+
     fn check_at(&self, authorization: &str, now: Instant) -> Verdict {
+        self.attempt(now, || self.matches(authorization))
+    }
+
+    fn attempt(&self, now: Instant, matches: impl FnOnce() -> bool) -> Verdict {
         let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         if f.1.is_some_and(|start| now.saturating_duration_since(start) >= LOCK_WINDOW) { *f = (0, None); }
         if f.0 >= MAX_FAILURES { return Verdict::Locked; }
-        if self.matches(authorization) {
+        if matches() {
             *f = (0, None);
             Verdict::Allowed
         } else {
@@ -198,8 +214,12 @@ mod tests {
         assert!(Auth::setup(Some("off"), None, None, true).err().unwrap().contains("IX_DELETE_ROOTS"));
         assert!(Auth::setup(Some("off"), u.clone(), p.clone(), true).is_err());
         assert!(Auth::setup(None, None, None, true).err().unwrap().contains("needs the login"));
-        // No login and no switch is still allowed (the server then only listens on loopback).
-        assert_eq!(Auth::setup(None, None, None, false).map(|(a, o)| (a.is_none(), o)), Ok((true, false)));
+        // Nothing set at all: the login is off (the default, for read-only use). Credentials switch it on.
+        assert_eq!(Auth::setup(None, None, None, false).map(|(a, o)| (a.is_none(), o)), Ok((true, true)));
+        assert!(Auth::setup(None, u.clone(), p.clone(), false).unwrap().0.is_some());
+        assert!(Auth::setup(None, u.clone(), None, false).is_err());
+        // Explicitly on, but no credentials: no login object, so a network listener refuses to start.
+        assert_eq!(Auth::setup(Some("on"), None, None, false).map(|(a, o)| (a.is_none(), o)), Ok((true, false)));
         // A typo in the switch never leaves the server open.
         assert!(Auth::setup(Some("of"), None, None, false).is_err());
         assert!(Auth::setup(Some("0"), None, None, false).is_err());
