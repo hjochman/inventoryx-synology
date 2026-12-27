@@ -391,6 +391,11 @@ function applyStaticTexts() {
   document.documentElement.lang = lang;
   for (const el of document.querySelectorAll('[data-i18n]')) el.innerHTML = t(el.dataset.i18n);
   for (const el of document.querySelectorAll('[data-i18n-title]')) el.title = t(el.dataset.i18nTitle);
+  // Symbol buttons have no text: the hover text is "name – explanation", the name is also their label.
+  for (const el of document.querySelectorAll('[data-i18n-name]')) {
+    el.title = t(el.dataset.i18nName) + ' – ' + t(el.dataset.i18nTitle);
+    el.setAttribute('aria-label', t(el.dataset.i18nName));
+  }
   for (const el of document.querySelectorAll('[data-i18n-ph]')) el.placeholder = t(el.dataset.i18nPh);
   for (const el of document.querySelectorAll('.lang-btn')) { el.textContent = t('lang.switch'); el.title = t('lang.tip'); }
 }

@@ -216,4 +216,5 @@ Nicht als erledigt melden, was ohne echtes NAS nicht prüfbar ist (Start auf der
 - **Container:** Start und Gesundheit auf der NAS, der Docker-Build mit `ring` und der `ldd`-Check nach der Umstellung auf `rustls` (Docker lokal nicht vorhanden).
 - **Laufwerke:** Zeitlimit bei einem echten Hänger (kein Test), Name eines künftigen USB-Mounts, Größen auf der NAS gegen DSM, Hardlinks auf dem echten ext4-Backup-Laufwerk, RAM bei Millionen Dateien.
 - **Freiwillig, nicht gebaut:** Hinweis „seit N Tagen nicht gesichert“, Aufgabenplaner-Skript für Hot-Plug.
+- **Hyper-Backup-Archive (`.hbk`) lesen und Dateien wiederherstellen:** geplant, nichts gebaut. Plan, Phasen, Aufwand und die Fragen für die gemeinsame Abstimmung der Oberfläche stehen in [`PLAN-HYPERBACKUP.md`](PLAN-HYPERBACKUP.md). Erst Phase 0 (Klärung am echten Archiv) und 0b (früh eigene Testarchive beschaffen und die Format-Annahmen prüfen), keine Oberfläche vor der Abstimmung.
 - **Sprache:** Fehlertexte des Servers außerhalb der Anmeldung und Dateiarten mit Eigennamen bleiben englisch.

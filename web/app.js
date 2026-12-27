@@ -558,8 +558,8 @@ function updateButtons() {
   const pin = $('tb-pin'), pinned = !!(S.scan && S.scan.pinned);
   pin.disabled = !(S.scan && S.scan.saved_to);
   pin.classList.toggle('on', pinned);
-  pin.textContent = t(pinned ? 'tb.pinned' : 'tb.pin');
-  pin.title = t(pinned ? 'tb.pinned.tip' : 'tb.pin.tip');
+  pin.title = t(pinned ? 'tb.pinned' : 'tb.pin') + ' – ' + t(pinned ? 'tb.pinned.tip' : 'tb.pin.tip');
+  pin.setAttribute('aria-label', t(pinned ? 'tb.pinned' : 'tb.pin'));
   $('tb-delete').hidden = !deleteActive();
   $('tb-delete').disabled = !sel || sel.id === 0;
   // A shared folder has no free or other space of its own (the numbers would be those of its
@@ -991,10 +991,12 @@ function copyText(text) {
   return Promise.resolve();
 }
 
+/// Shows a check mark and `text` as hover text on a symbol button for a moment.
 function flash(button, text) {
-  const old = button.textContent;
-  button.textContent = text;
-  setTimeout(() => { button.textContent = old; }, 1200);
+  const old = button.innerHTML, oldTitle = button.title;
+  button.textContent = '✓';
+  button.title = text;
+  setTimeout(() => { button.innerHTML = old; button.title = oldTitle; }, 1200);
 }
 
 function switchLang() {

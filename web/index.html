@@ -80,17 +80,17 @@
 
 <section id="doc" class="view" hidden>
   <header class="toolbar">
-    <button id="tb-volumes" class="btn" data-i18n="tb.volumes" data-i18n-title="tb.volumes.tip">Volumes</button>
+    <button id="tb-volumes" class="btn icon-btn" data-i18n-name="tb.volumes" data-i18n-title="tb.volumes.tip"><svg viewBox="0 0 24 24"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg></button>
     <span class="sep"></span>
-    <button id="tb-zoom-out" class="btn" data-i18n="tb.zoomOut" data-i18n-title="tb.zoomOut.tip">Zoom Out</button>
-    <button id="tb-zoom-in" class="btn" data-i18n="tb.zoomIn" data-i18n-title="tb.zoomIn.tip">Zoom In</button>
-    <button id="tb-parent" class="btn" data-i18n="tb.parent" data-i18n-title="tb.parent.tip">Select Parent</button>
+    <button id="tb-zoom-out" class="btn icon-btn" data-i18n-name="tb.zoomOut" data-i18n-title="tb.zoomOut.tip"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg></button>
+    <button id="tb-zoom-in" class="btn icon-btn" data-i18n-name="tb.zoomIn" data-i18n-title="tb.zoomIn.tip"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/><line x1="11" y1="8" x2="11" y2="14"/></svg></button>
+    <button id="tb-parent" class="btn icon-btn" data-i18n-name="tb.parent" data-i18n-title="tb.parent.tip"><svg viewBox="0 0 24 24"><polyline points="14 9 9 4 4 9"/><path d="M20 20h-7a4 4 0 0 1-4-4V4"/></svg></button>
     <span class="sep"></span>
-    <button id="tb-refresh" class="btn" data-i18n="tb.refresh" data-i18n-title="tb.refresh.tip">Refresh</button>
-    <button id="tb-pin" class="btn" disabled>Keep scan</button>
-    <button id="tb-copy" class="btn" data-i18n="tb.copy" data-i18n-title="tb.copy.tip">Copy Path</button>
-    <button id="tb-delete-enable" class="btn danger" data-i18n="tb.deleteEnable" data-i18n-title="tb.deleteEnable.tip" hidden>Enable deleting…</button>
-    <button id="tb-delete" class="btn danger" data-i18n="tb.delete" data-i18n-title="tb.delete.tip" hidden>Delete…</button>
+    <button id="tb-refresh" class="btn icon-btn" data-i18n-name="tb.refresh" data-i18n-title="tb.refresh.tip"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
+    <button id="tb-pin" class="btn icon-btn" disabled><svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></button>
+    <button id="tb-copy" class="btn icon-btn" data-i18n-name="tb.copy" data-i18n-title="tb.copy.tip"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+    <button id="tb-delete-enable" class="btn icon-btn danger" data-i18n-name="tb.deleteEnable" data-i18n-title="tb.deleteEnable.tip" hidden><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg></button>
+    <button id="tb-delete" class="btn icon-btn danger" data-i18n-name="tb.delete" data-i18n-title="tb.delete.tip" hidden><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg></button>
     <span class="sep"></span>
     <label class="check" data-i18n-title="tb.physical.tip"><input id="opt-physical" type="checkbox"> <span data-i18n="tb.physical">Size on disk</span></label>
     <label class="check" data-i18n-title="tb.links.tip"><input id="opt-links" type="checkbox"> <span data-i18n="tb.links">Count every hard link</span></label>
@@ -101,7 +101,7 @@
       <input id="search" type="search" data-i18n-ph="tb.search" autocomplete="off" spellcheck="false">
       <div id="search-results" class="search-results" hidden></div>
     </div>
-    <button id="tb-inspector" class="btn" data-i18n="tb.inspector" data-i18n-title="tb.inspector.tip">Inspector</button>
+    <button id="tb-inspector" class="btn icon-btn" data-i18n-name="tb.inspector" data-i18n-title="tb.inspector.tip"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button>
     <span class="user-box" hidden><span class="user-name dim"></span> <button class="btn small logout-btn" data-i18n="login.logout">Log out</button></span>
     <button class="btn small lang-btn"></button>
   </header>

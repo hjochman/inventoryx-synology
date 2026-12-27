@@ -53,6 +53,8 @@ body {
 }
 .btn:hover:not(:disabled) { background: var(--panel-2); }
 .btn:disabled { opacity: 0.45; cursor: default; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; padding: 4px 7px; }
+.icon-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ctx { position: fixed; z-index: 30; min-width: 190px; padding: 5px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3); }
 .ctx button { display: block; width: 100%; text-align: left; font: inherit; color: var(--text); background: none; border: 0; border-radius: 5px; padding: 5px 10px; cursor: pointer; }
 .ctx button:hover:not(:disabled) { background: var(--sel); color: var(--sel-text); }
