@@ -93,6 +93,7 @@ fn default_remover() -> crate::remove::Remover { crate::remove::remove }
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const I18N_JS: &str = include_str!("../web/i18n.js");
 const TREEMAP_JS: &str = include_str!("../web/treemap.js");
 const OUTLINE_JS: &str = include_str!("../web/outline.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -103,7 +104,8 @@ fn node_json(ix: &Index, id: u32) -> Value {
     let n = &ix.nodes[id as usize];
     json!({
         "id": id, "name": text(ix.name(id)), "dir": n.is_dir(), "logical": n.logical,
-        "physical": n.physical, "kind": n.kind, "files": n.files, "children": n.child_count,
+        "physical": n.physical, "full_logical": n.full_logical, "full_physical": n.full_physical,
+        "nlink": n.nlink, "kind": n.kind, "files": n.files, "children": n.child_count,
         "flags": n.flags,
         "source": ix.sources.get(n.source as usize).map(|s| s.label.clone()),
     })
@@ -219,7 +221,7 @@ impl App {
             "allowed": false, "reason": Value::Null, "typed": false, "typed_reason": Value::Null,
             "name": text(ix.name(id)), "path": text(&ix.display_path(id)), "paths": [],
             "dir": node.is_dir(), "files": node.files, "bytes": node.physical.max(node.logical),
-            "token": Value::Null,
+            "frees": ix.freed(id).1, "frees_less": ix.freed(id).1 < node.full_physical, "token": Value::Null,
         });
         match self.delete_checked(l, id) {
             Err((_, why)) => v["reason"] = json!(why),
@@ -408,7 +410,7 @@ impl App {
     }
 
     pub fn finish(index: Index, target: String) -> Loaded {
-        let st = stats::compute(&index, ROOT);
+        let st = stats::compute(&index, ROOT, false);
         let order: Vec<u16> = st.kinds.iter().map(|k| k.kind).collect();
         let colors = kinds::palette(&order, index.kinds.count());
         let id = index.finished.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -418,7 +420,7 @@ impl App {
     }
 
     /// Starts a scan in the background. Fails if one is already running.
-    pub fn start_scan(self: &Arc<Self>, target: &str) -> Result<(), (u16, String)> {
+    pub fn start_scan(self: &Arc<Self>, target: &str, show_system: bool) -> Result<(), (u16, String)> {
         let spec = self.platform.spec_for(target).ok_or((400, format!("Unknown scan target: {target}")))?;
         // Checked before anything is replaced: a mistyped path must not discard a loaded scan.
         use std::os::unix::ffi::OsStrExt;
@@ -439,7 +441,7 @@ impl App {
         let app = self.clone();
         let target = target.to_string();
         let spawned = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
-            let result = scan::start(spec, Arc::new(KindTable::new()), progress);
+            let result = scan::start_with(spec, Arc::new(KindTable::new()), progress, !show_system);
             let mut error = None;
             match result {
                 Ok(index) => {
@@ -507,7 +509,8 @@ impl App {
             v["scan"] = json!({
                 "id": l.id.to_string(), "target": l.target, "label": ix.label, "display_root": text(&ix.display_root),
                 "files": root.files, "nodes": ix.nodes.len(), "logical": root.logical,
-                "physical": root.physical, "unreadable": ix.unreadable,
+                "physical": root.physical, "full_logical": root.full_logical, "full_physical": root.full_physical,
+                "unreadable": ix.unreadable,
                 "finished": l.id / 1000, "duration_ms": ix.duration.as_millis() as u64,
                 "memory": ix.memory_bytes(), "fs_total": ix.fs_total, "fs_free": ix.fs_free,
                 "other": ix.other_space(), "from_disk": l.from_disk, "zfs": l.zfs,
@@ -525,6 +528,7 @@ impl App {
         match (req.method.as_str(), path) {
             ("GET", "" | "/index.html") => return stat("text/html; charset=utf-8", INDEX_HTML),
             ("GET", "/app.js") => return stat("text/javascript; charset=utf-8", APP_JS),
+            ("GET", "/i18n.js") => return stat("text/javascript; charset=utf-8", I18N_JS),
             ("GET", "/treemap.js") => return stat("text/javascript; charset=utf-8", TREEMAP_JS),
             ("GET", "/outline.js") => return stat("text/javascript; charset=utf-8", OUTLINE_JS),
             ("GET", "/style.css") => return stat("text/css; charset=utf-8", STYLE_CSS),
@@ -533,7 +537,9 @@ impl App {
             ("POST", "/api/scan") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let Some(target) = body["target"].as_str() else { return Response::error(400, "Missing target") };
-                return match self.start_scan(target) {
+                // Synology system folders are left out unless the page asks for them.
+                let show_system = body["system"].as_bool().unwrap_or(false);
+                return match self.start_scan(target, show_system) {
                     Ok(()) => Response::json(json!({ "ok": true })),
                     Err((code, msg)) => Response::error(code, &msg),
                 };
@@ -617,6 +623,14 @@ impl App {
                     "real_path": text(&ix.real_path(id)), "ancestors": ancestors,
                 }))
             }
+            "/api/links" => {
+                // The other places the same file is found at.
+                let Some(id) = node_param("node") else { return Response::error(400, "Bad node") };
+                let group = ix.link_group(id);
+                let paths: Vec<String> = group.iter().filter(|r| r.node != id && !ix.nodes[r.node as usize].is_removed())
+                    .take(50).map(|r| text(&ix.display_path(r.node))).collect();
+                Response::json(json!({ "nlink": ix.nodes[id as usize].nlink, "seen": group.len(), "paths": paths }))
+            }
             "/api/delete-check" => {
                 if l.id.to_string() != req.q("scan") {
                     return Response::error(409, "The scan has changed since this page loaded. Reload the page.");
@@ -627,17 +641,20 @@ impl App {
             "/api/treemap" => {
                 let Some(root) = node_param("root") else { return Response::error(400, "Bad root") };
                 let (w, h) = (req.q_u32("w").unwrap_or(0).min(8192), req.q_u32("h").unwrap_or(0).min(8192));
+                // Free and other space are measured on the disk, where a link counts once.
+                let full = req.q_flag("links");
                 let opts = LayoutOpts {
                     physical: req.q_flag("physical"),
-                    free: if req.q_flag("free") { ix.fs_free } else { 0 },
-                    other: if req.q_flag("other") { ix.other_space() } else { 0 },
+                    full,
+                    free: if req.q_flag("free") && !full { ix.fs_free } else { 0 },
+                    other: if req.q_flag("other") && !full { ix.other_space() } else { 0 },
                 };
                 let cells = layout::layout(ix, root, w, h, opts);
                 Response { status: 200, content_type: "application/octet-stream", body: layout::encode(&cells, w, h) }
             }
             "/api/stats" => {
                 let Some(root) = node_param("root") else { return Response::error(400, "Bad root") };
-                let st = stats::compute(ix, root);
+                let st = stats::compute(ix, root, req.q_flag("links"));
                 let largest = if req.q_flag("physical") { &st.largest_physical } else { &st.largest_logical };
                 Response::json(json!({
                     "kinds": st.kinds.iter().map(|k| json!({
@@ -647,7 +664,7 @@ impl App {
                 }))
             }
             "/api/search" => {
-                let (hits, total) = stats::search(ix, req.q("q"), req.q_flag("physical"), 300);
+                let (hits, total) = stats::search(ix, req.q("q"), req.q_flag("physical"), req.q_flag("links"), 300);
                 Response::json(json!({
                     "total": total,
                     "hits": hits.iter().map(|&id| node_with_path(ix, id)).collect::<Vec<_>>(),
@@ -683,6 +700,44 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("scan did not finish");
+    }
+
+    #[test]
+    fn hard_links_have_two_views_and_a_list_of_other_paths() {
+        let root = fixture("api-links");
+        write(&root.join("a/f.bin"), 6_000);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a/f.bin"), root.join("b/f.bin")).unwrap();
+        let store = fixture("api-links-store");
+        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(), synology: None }, Store::Dir(store));
+        assert_eq!(post(&app, "/api/scan", json!({ "target": format!("path:{}", root.display()) })).status, 200);
+        wait_ready(&app);
+        let root_node = body(&get(&app, "/api/node", &[("id", "0")]));
+        assert_eq!(root_node["node"]["logical"], 6_000);
+        assert_eq!(root_node["node"]["full_logical"], 12_000);
+        let kids = body(&get(&app, "/api/children", &[("node", "0")]));
+        let b = kids["items"].as_array().unwrap().iter().find(|k| k["name"] == "b").unwrap()["id"].as_u64().unwrap();
+        let inside = body(&get(&app, "/api/children", &[("node", &b.to_string())]));
+        let dup = &inside["items"][0];
+        assert_eq!(dup["logical"], 0);
+        assert_eq!(dup["full_logical"], 6_000);
+        assert_eq!(dup["nlink"], 2);
+        let others = body(&get(&app, "/api/links", &[("node", &dup["id"].to_string())]));
+        assert_eq!(others["nlink"], 2);
+        assert_eq!(others["paths"].as_array().unwrap().len(), 1);
+        assert!(others["paths"][0].as_str().unwrap().ends_with("/a/f.bin"));
+        // The second view counts every link: stats show both files in full.
+        let once = body(&get(&app, "/api/stats", &[("root", "0")]));
+        let all = body(&get(&app, "/api/stats", &[("root", "0"), ("links", "1")]));
+        assert_eq!(once["kinds"][0]["logical"], 6_000);
+        assert_eq!(all["kinds"][0]["logical"], 12_000);
+        let hits = body(&get(&app, "/api/search", &[("q", "f.bin"), ("links", "1")]));
+        assert_eq!(hits["total"], 2);
+        // Deleting one link of two gives nothing back; the whole folder does.
+        let scan_id = body(&get(&app, "/api/status", &[]))["scan"]["id"].as_str().unwrap().to_string();
+        let check = |node: String| body(&get(&app, "/api/delete-check", &[("node", &node), ("scan", &scan_id)]));
+        assert_eq!(check(b.to_string())["frees"], 0);
+        assert_eq!(check("0".into())["frees"], root_node["node"]["physical"]);
     }
 
     #[test]

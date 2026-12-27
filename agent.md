@@ -8,7 +8,7 @@ Web-Oberfläche im Stil von Disk Inventory X, die als Container auf einer **Syno
 
 Das Cargo-Paket heißt `inventoryx-synology`, das Binary `inventoryx`. Die Unraid-Plugin-Dateien sind entfernt.
 
-Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 3 sind im Code fertig (79 Tests), als Nächstes kommt Phase 5 (Synology-Ordner ausblenden), dann 6 (i18n), 4 (Hardlinks), 7 (Löschen). Auf der NAS ist noch nichts gestartet getestet.
+Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 6 sind im Code fertig (84 Tests; Phase 4 = Hardlinks), als Nächstes kommt Phase 7 (Löschen, dazu `IX_AUTH=off`, nur ohne `IX_DELETE_ROOTS`). Auf der NAS ist noch nichts gestartet getestet.
 
 ## Entscheidungen des Nutzers (final, nicht erneut aufrollen)
 
@@ -95,7 +95,7 @@ Abhängigkeiten sind absichtlich knapp: `libc`, `memchr`, `serde_json`. Neue Cra
 Das externe SATA-Backup-Laufwerk nutzt **`rsync --link-dest`** auf **HFS+**. Hardlinks müssen korrekt behandelt werden:
 
 - Der Schlüssel eines Hardlinks ist `(dev, ino)` mit `nlink > 1`.
-- Die Zuordnung, welches Vorkommen zählt, muss **deterministisch** sein (nicht vom Thread-Wettlauf abhängen).
+- Die Zuordnung, welches Vorkommen zählt, muss **deterministisch** sein (nicht vom Thread-Wettlauf abhängen). Umgesetzt: Es zählt der alphabetisch erste Pfad (`scan::assign_links`), alle Links behalten ihre echte Größe (`Node::full_*`), die Link-Tabelle liegt in `Index::links`.
 - Gezeigt werden „einmal zählen“ (wie `du`) und „jeden Link voll zählen“.
 - Für das Löschen zählt der tatsächlich freigegebene Platz: nur Inodes, deren **alle** Links im gewählten Teilbaum liegen.
 

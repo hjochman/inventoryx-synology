@@ -12,6 +12,8 @@ pub const OTHER_NODE: u32 = u32::MAX - 2;
 #[derive(Clone, Copy, Default)]
 pub struct LayoutOpts {
     pub physical: bool,
+    /// Count every hard link in full.
+    pub full: bool,
     /// Bytes of free space to show beside the root's children (0 = hidden).
     pub free: u64,
     /// Bytes used by other files on the volume (0 = hidden).
@@ -72,7 +74,7 @@ pub fn layout_capped(ix: &Index, root: u32, w: u32, h: u32, opts: LayoutOpts, ma
     let mut ctx = Ctx { ix, opts, cells: Vec::with_capacity(4096), max_cells };
     let Some(node) = ix.node(root) else { return ctx.cells };
     let extra = if root == ROOT { opts.free + opts.other } else { 0 };
-    if w < 1 || h < 1 || node.size(opts.physical) + extra == 0 { return ctx.cells; }
+    if w < 1 || h < 1 || node.size_in(opts.physical, opts.full) + extra == 0 { return ctx.cells; }
     ctx.add(root, Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, [0.0; 4], CUSHION_HEIGHT, true);
     ctx.cells
 }
@@ -102,17 +104,17 @@ impl Ctx<'_> {
         });
         if !subdivide { return; }
 
-        let physical = self.opts.physical;
+        let (physical, full) = (self.opts.physical, self.opts.full);
         let mut items: Vec<(u32, f64)> = self.ix.children(id)
-            .map(|c| (c, self.ix.nodes[c as usize].size(physical) as f64))
+            .map(|c| (c, self.ix.nodes[c as usize].size_in(physical, full) as f64))
             .filter(|&(_, s)| s > 0.0)
             .collect();
         if has_extra {
             if self.opts.other > 0 { items.push((OTHER_NODE, self.opts.other as f64)); }
             if self.opts.free > 0 { items.push((FREE_NODE, self.opts.free as f64)); }
         }
-        // Children are stored by physical size; any other order needs a sort.
-        if !physical || has_extra {
+        // Children are stored by the size that counts links once; any other order needs a sort.
+        if !physical || full || has_extra {
             items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         }
         let total: f64 = items.iter().map(|i| i.1).sum();
@@ -278,7 +280,7 @@ mod tests {
         let ix = scan_paths(&[&root]);
         assert!(layout(&ix, 0, 800, 600, LayoutOpts { physical: false, ..Default::default() }).is_empty());
         assert!(layout(&ix, 99, 800, 600, LayoutOpts::default()).is_empty());
-        let cells = layout(&ix, 0, 800, 600, LayoutOpts { physical: true, free: 10, other: 30 });
+        let cells = layout(&ix, 0, 800, 600, LayoutOpts { physical: true, full: false, free: 10, other: 30 });
         let free = cells.iter().find(|c| c.node == FREE_NODE).unwrap();
         let other = cells.iter().find(|c| c.node == OTHER_NODE).unwrap();
         assert_eq!(free.kind, kinds::FREE);

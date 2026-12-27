@@ -123,7 +123,7 @@ class Outline {
       el.classList.add('more');
       el.style.paddingLeft = 8 + (row.more.depth + 1) * 14 + 'px';
       const left = row.more.node.children - row.more.kids.length;
-      span('name', `Show more (${left.toLocaleString()} not shown)`);
+      span('name', t('row.more', { n: fmtNum(left) }));
       return el;
     }
     const { node, depth } = row.item;
@@ -135,9 +135,9 @@ class Outline {
     const name = span('name', node.name);
     name.title = node.name;
     span('size', this.opts.sizeText(node));
-    let kind = node.dir ? `${node.files.toLocaleString()} file${node.files === 1 ? '' : 's'}` : this.opts.kindName(node.kind);
-    if (node.flags & 4) kind = 'Could not be read';
-    else if (node.flags & 8) kind = 'Other filesystem';
+    let kind = node.dir ? t('files', { n: node.files }) : this.opts.kindName(node.kind);
+    if (node.flags & 4) kind = t('row.unreadable');
+    else if (node.flags & 8) kind = t('row.otherFs');
     span('kind dim', kind);
     return el;
   }

@@ -21,8 +21,13 @@ pub const SOURCE_MERGED: u8 = 255;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
+    /// Size as `du` counts it: of the files with several hard links only one link counts
+    /// (see `F_HARDLINK_DUP`), the others are 0, and folders add up what counts.
     pub logical: u64,
     pub physical: u64,
+    /// Size with every hard link counted in full ("apparent" size).
+    pub full_logical: u64,
+    pub full_physical: u64,
     pub name_off: u32,
     pub parent: u32,
     pub first_child: u32,
@@ -35,16 +40,39 @@ pub struct Node {
     pub kind: u16,
     pub flags: u8,
     pub source: u8,
-    /// Explicit, so the struct has no hidden padding and can be written to disk as it is.
-    pub reserved: u16,
+    /// Number of hard links of a file (saturating); 0 or 1 for everything else. Also keeps
+    /// the struct free of hidden padding, so it can be written to disk as it is.
+    pub nlink: u16,
 }
 
-const _: () = assert!(std::mem::size_of::<Node>() == 48);
+const _: () = assert!(std::mem::size_of::<Node>() == 64);
+
+/// One file that has several hard links, as seen in the scan. The records of one inode are
+/// next to each other and in a fixed order (by path); the first one is the link that counts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LinkRec {
+    pub dev: u64,
+    pub ino: u64,
+    /// Links the inode has on disk, which may be more than the scan saw.
+    pub nlink: u32,
+    pub node: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<LinkRec>() == 24);
 
 impl Node {
     pub fn is_dir(&self) -> bool { self.flags & F_DIR != 0 }
     pub fn is_removed(&self) -> bool { self.flags & F_REMOVED != 0 }
-    pub fn size(&self, physical: bool) -> u64 { if physical { self.physical } else { self.logical } }
+    /// Like `size`; with `full` every hard link counts in full.
+    pub fn size_in(&self, physical: bool, full: bool) -> u64 {
+        match (physical, full) {
+            (true, false) => self.physical,
+            (false, false) => self.logical,
+            (true, true) => self.full_physical,
+            (false, true) => self.full_logical,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +96,10 @@ pub struct Index {
     pub duration: Duration,
     pub fs_total: u64,
     pub fs_free: u64,
+    /// Files with several hard links, grouped by inode (see `LinkRec`).
+    pub links: Vec<LinkRec>,
+    /// Indexes into `links`, ordered by node id; not saved, see `index_links`.
+    pub link_by_node: Vec<u32>,
 }
 
 pub const ROOT: u32 = 0;
@@ -83,6 +115,58 @@ impl Index {
     pub fn lower_name(&self, id: u32) -> &[u8] {
         let n = &self.nodes[id as usize];
         &self.lower[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+    }
+
+    /// Builds `link_by_node`; call once `links` is filled.
+    pub fn index_links(&mut self) {
+        let mut by_node: Vec<u32> = (0..self.links.len() as u32).collect();
+        by_node.sort_by_key(|&i| self.links[i as usize].node);
+        self.link_by_node = by_node;
+    }
+
+    fn link_pos(&self, id: u32) -> Option<usize> {
+        let at = self.link_by_node.binary_search_by_key(&id, |&i| self.links[i as usize].node).ok()?;
+        Some(self.link_by_node[at] as usize)
+    }
+
+    /// All links of the inode `id` belongs to, in path order (the first one counts).
+    /// Empty if `id` is not a hard-linked file.
+    pub fn link_group(&self, id: u32) -> &[LinkRec] {
+        let Some(pos) = self.link_pos(id) else { return &[] };
+        let key = (self.links[pos].dev, self.links[pos].ino);
+        let start = self.links.partition_point(|l| (l.dev, l.ino) < key);
+        let end = self.links.partition_point(|l| (l.dev, l.ino) <= key);
+        &self.links[start..end]
+    }
+
+    /// Space that deleting `id` and everything below it gives back: what counts below it,
+    /// minus the files that keep another hard link outside it.
+    pub fn freed(&self, id: u32) -> (u64, u64) {
+        let top = &self.nodes[id as usize];
+        if top.is_removed() { return (0, 0); }
+        let mut out = (top.logical, top.physical);
+        // Per inode: links inside, and the size of the link that counts if it is inside.
+        let mut seen: std::collections::HashMap<(u64, u64), (u32, u32, Option<(u64, u64)>)> = Default::default();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            let n = &self.nodes[cur as usize];
+            if n.is_removed() { continue; }
+            if n.is_dir() { stack.extend(self.children(cur)); continue; }
+            let Some(pos) = self.link_pos(cur) else { continue };
+            let rec = &self.links[pos];
+            let e = seen.entry((rec.dev, rec.ino)).or_insert((0, rec.nlink, None));
+            e.0 += 1;
+            if n.flags & F_HARDLINK_DUP == 0 { e.2 = Some((n.logical, n.physical)); }
+        }
+        for (inside, nlink, counted) in seen.into_values() {
+            if inside < nlink {
+                if let Some((l, p)) = counted {
+                    out.0 = out.0.saturating_sub(l);
+                    out.1 = out.1.saturating_sub(p);
+                }
+            }
+        }
+        out
     }
 
     /// Children, sorted by physical size, largest first.
@@ -139,15 +223,17 @@ impl Index {
     /// listings and its size and file count come off every folder above it.
     pub fn mark_removed(&mut self, id: u32) {
         if id == ROOT || self.nodes[id as usize].is_removed() { return; }
-        let (logical, physical, files) = {
+        let (logical, physical, files, full_logical, full_physical) = {
             let n = &self.nodes[id as usize];
-            (n.logical, n.physical, n.files)
+            (n.logical, n.physical, n.files, n.full_logical, n.full_physical)
         };
         let mut up = self.nodes[id as usize].parent;
         loop {
             let n = &mut self.nodes[up as usize];
             n.logical = n.logical.saturating_sub(logical);
             n.physical = n.physical.saturating_sub(physical);
+            n.full_logical = n.full_logical.saturating_sub(full_logical);
+            n.full_physical = n.full_physical.saturating_sub(full_physical);
             n.files = n.files.saturating_sub(files);
             if up == ROOT { break; }
             up = n.parent;
@@ -159,6 +245,8 @@ impl Index {
             n.flags |= F_REMOVED;
             n.logical = 0;
             n.physical = 0;
+            n.full_logical = 0;
+            n.full_physical = 0;
             n.files = 0;
         }
         self.fs_free = self.fs_free.saturating_add(physical).min(self.fs_total);
@@ -169,6 +257,7 @@ impl Index {
     pub fn is_consistent(&self, kind_count: usize) -> bool {
         let n = self.nodes.len();
         if n == 0 || self.names.len() != self.lower.len() || self.nodes[0].parent != 0 { return false; }
+        if !self.links.iter().all(|l| (l.node as usize) < n) { return false; }
         self.nodes.iter().enumerate().all(|(id, node)| {
             let children_ok = (node.first_child as u64 + node.child_count as u64) <= n as u64
                 // children come after their parent, which also rules out cycles

@@ -1,7 +1,7 @@
 # Plan: InventoryX für Synology (DS1522+, DSM 7.x, Container Manager)
 
-Status: **in Umsetzung, Phasen 0 bis 3 sind im Code fertig, Phase 5 ist die nächste.** Siehe „Stand und nächste Schritte“ am Ende. Basis ist dieser Fork von `DanITman/inventoryx` (GPL-3.0-or-later).
-Baseline: `cargo test` läuft lokal (macOS, Rust 1.101 über `brew install rustup`), Ausgangsstand 54, jetzt 79 grüne Tests.
+Status: **in Umsetzung, Phasen 0 bis 6 sind im Code fertig, als Nächstes kommt Phase 7 (Löschen).** Siehe „Stand und nächste Schritte“ am Ende. Basis ist dieser Fork von `DanITman/inventoryx` (GPL-3.0-or-later).
+Baseline: `cargo test` läuft lokal (macOS, Rust 1.101 über `brew install rustup`), Ausgangsstand 54, jetzt 80 grüne Tests.
 
 ## Ziel
 
@@ -18,7 +18,7 @@ Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synolo
 | Frage | Entscheidung |
 |---|---|
 | Externe Laufwerke | automatisch anzeigen **und merken**: zuletzt gesehene Laufwerke bleiben mit ihrem letzten Scan sichtbar (offline markiert) |
-| Authentifizierung | HTTP Basic Auth (ein Benutzer), HTTPS über den DSM-Reverse-Proxy |
+| Authentifizierung | HTTP Basic Auth (ein Benutzer), HTTPS über den DSM-Reverse-Proxy. **Abschaltbar, solange alles nur lesend eingebunden ist:** `.env` bekommt `IX_AUTH=off`. Sobald das Löschen aktiviert wird (`IX_DELETE_ROOTS` gesetzt), ist die Anmeldung **zwingend**, `IX_AUTH=off` führt dann zum Startfehler (siehe „Löschen“). Umgesetzt wird das in Phase 7, vorher bleibt die Anmeldung für jede Nicht-Loopback-Adresse Pflicht |
 | Systemordner | `@eaDir`, `#snapshot` und `@sharesnap` standardmäßig ausgeblendet, per Schalter sichtbar. `#recycle` wird gezählt |
 | Sprache | Deutsch und Englisch, Umschalter im UI, Vorgabe nach Browser-Sprache |
 | Löschen | **standardmäßig aus**, im UI einschaltbar, nur mit Prüfungen und Sicherheitsabfragen (siehe unten) |
@@ -26,7 +26,7 @@ Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synolo
 | Backup-Laufwerke | **beide externen Platten werden als ext4 neu formatiert, gesichert wird komplett mit Hyper Backup** (siehe „Entscheidung: Backup-Laufwerke“). Das eigene `rsync --link-dest`-Skript entfällt. Für den Notfall am Mac ist Paragon extFS vorhanden |
 | Hardlinks (Phase 4) | bleiben im Plan, sind aber **nach hinten gerückt** (nach den Phasen 5 und 6, vor dem Löschen), weil der Hauptanlass (rsync-Backup auf HFS+) wegfällt |
 | Port, Image | Host-Port **5858** (7878 ist belegt), im Container 7878. Image `ubi9/ubi` auch zur Laufzeit, wegen `curl` für den Healthcheck |
-| Zugangsdaten | `.env` neben der Compose-Datei (`IX_USER`, `IX_PASSWORD`, optional `IX_ALLOWED_HOSTS`), Vorlage `.env.example`. `.env` ist in `.gitignore` und `.dockerignore` |
+| Zugangsdaten | `.env` neben der Compose-Datei (`IX_USER`, `IX_PASSWORD`, optional `IX_ALLOWED_HOSTS`, später `IX_AUTH=off`), Vorlage `.env.example`. `.env` ist in `.gitignore` und `.dockerignore` |
 | Arbeitsregeln | **Nichts Privates ins Repository** (Share-Namen, Hostname, Benutzer, Pfade der echten NAS; Fixtures mit erfundenen Namen). **Kein GitHub Actions.** **Commit und Push nur nach ausdrücklicher Zustimmung des Nutzers.** Der `README.md`-Abschnitt zum Kopieren per `scp` stammt vom Nutzer und bleibt |
 
 ## Rahmenbedingungen
@@ -114,7 +114,7 @@ Die neue Plattform `Synology` (Erkennung über `IX_HOST_ROOT` oder `/host/etc/sy
 - Ziel-IDs: `vol:volume1`, `ext:volumeSATA1/satashare1-1`, `share:volume1/<name>`, `path:/volume1/...`. `spec_for` schlägt sie in der aktuellen Mount-Tabelle nach, ein Pfad außerhalb der erkannten Laufwerke ist ein unbekanntes Ziel (`..` und Symlinks werden aufgelöst).
 - Shared Folders: oberste Ordner eines Volumes ohne `.`, `@`, `#` am Anfang und ohne `lost+found`.
 - Zeitlimit 5 s pro Laufwerksliste (ein Thread pro Laufwerk), ein hängender Treiber zeigt „not responding“ und hält die Seite nicht an. **Ungetestet** gegen einen echten Hänger.
-- Die Gruppennamen („Volumes“, „External drives“, „Shared folders“) und die Detailtexte sind noch englisch, i18n kommt in Phase 6.
+- Die Gruppennamen („Volumes“, „External drives“, „Shared folders“) und die Detailtexte kommen englisch vom Server und werden in der UI übersetzt (Phase 6).
 - Die zweiten Mounts der Shares unter `@appdata/ContainerManager/all_shares` sind Mount-Punkte und werden vom Scanner nicht betreten (`may_enter` erlaubt nur Btrfs-Subvolumes ohne eigenen Mount und ZFS-Datasets). Dadurch zählt nichts doppelt.
 - Hot-Plug: neue Laufwerke brauchen einen Neustart des Projekts (Idee: Aufgabenplaner-Skript, das `/proc/mounts` vergleicht und neu startet, optional).
 
@@ -124,7 +124,7 @@ Docker verweigert `rslave`, wenn der Quell-Mount nicht „shared“ oder „slav
 
 ## Hardlinks (Backup-Laufwerk)
 
-**Ist-Stand:** `scan.rs` merkt sich `(dev, ino)` aller Dateien mit `nlink > 1` in einem Set. Das erste gesehene Vorkommen zählt, jedes weitere bekommt Größe 0 und `F_HARDLINK_DUP`.
+**Ist-Stand vor Phase 4 (jetzt ersetzt, siehe unten „Umgesetzt“):** `scan.rs` merkte sich `(dev, ino)` aller Dateien mit `nlink > 1` in einem Set. Das erste gesehene Vorkommen zählt, jedes weitere bekommt Größe 0 und `F_HARDLINK_DUP`.
 
 Das hat bei Backup-Laufwerken drei Probleme:
 
@@ -144,6 +144,16 @@ Das hat bei Backup-Laufwerken drei Probleme:
 | Speicher begrenzen | Einträge, deren Links alle gesehen wurden (`gesehen == nlink`), werden sofort aus der Tabelle entfernt. Hardlinks außerhalb des Scan-Bereichs bleiben eingetragen |
 | Geräte-Schlüssel | Der Schlüssel bleibt `(dev, ino)`. Hardlinks können nicht über Btrfs-Subvolumes hinweg existieren, das passt also |
 
+**Umgesetzt (Phase 4):**
+- Die Worker sammeln pro Ordner nur `(dev, ino, nlink, Eintrag)`. Nach dem Scan (`scan::assign_links`) zählt je Inode der **alphabetisch erste Pfad** (Dateien und Unterordner gemischt nach Name, Tiefensuche), die übrigen bekommen `F_HARDLINK_DUP`. Test: acht Scans liefern gleiche Größen.
+- Jeder Knoten hat `logical`/`physical` (Link einmal gezählt, Vorgabe) und `full_logical`/`full_physical` (jeder Link voll). `Node` ist dadurch **64 statt 48 Byte**, der Index braucht etwa ein Drittel mehr Speicher. `Node::nlink` hält die Link-Anzahl.
+- `Index::links` ist die Seitentabelle (24 Byte je verlinkter Datei, nach Inode gruppiert, der zählende Link zuerst). Gespeichert wird sie in Dateiformat **Version 3**; ältere gespeicherte Scans werden verworfen und neu gescannt.
+- `Index::freed(id)` liefert den freigegebenen Platz (Zählwert des Teilbaums minus Dateien, die noch einen Link außerhalb haben). `/api/delete-check` meldet `frees` und `frees_less`, `/api/links?node=` die weiteren Pfade.
+- Abweichung vom Entwurf: Die frühe Entfernung vollständig gesehener Inodes aus einer Tabelle entfällt, weil es während des Scans keine gemeinsame Tabelle mehr gibt (kein Mutex-Wettlauf). Speicher: Tabelle plus Sortierung nur für verlinkte Dateien. Die Messung bei Millionen Dateien steht noch aus.
+- UI: Schalter „Jeden Hardlink zählen“ (Treemap, Liste, Inspector, Suche), „Hardlink, N Links“ in der Statuszeile mit den weiteren Pfaden als Tooltip, „Gibt X frei“ im Löschdialog. Im Modus „jeden Link zählen“ sind „Freier Platz“ und „Anderer Platz“ aus, weil der Datenträger eine Datei nur einmal zählt. Die Reihenfolge der Kinder in der Liste bleibt die der Vorgabe-Ansicht.
+- Bekannte Grenze: `Index::mark_removed` (Löschen in Phase 7) zieht den Eintrag ab, ordnet aber nicht neu zu, welcher Link zählt, wenn der zählende Link gelöscht wird und ein anderer bleibt. Das ist in Phase 7 zu beheben.
+- Offen: Prüfung auf dem echten Backup-Laufwerk (ext4), RAM-Messung bei Millionen Dateien.
+
 ### HFS+ als Besonderheit
 
 Das Backup-Laufwerk ist HFS+ (nicht Ext4/Btrfs). Unter Linux/DSM gilt dafür:
@@ -161,6 +171,7 @@ Tests (Fixtures): rsnapshot-artige Bäume mit mehreren Snapshots, Teil-Scan (Lin
 Das Löschen ist eine eigene, später umgesetzte Phase. Vorher bleibt der bestehende Unraid-Zweig deaktiviert.
 
 1. **Voraussetzungen:** Das Löschen ist nur möglich für Laufwerke, die der Container schreibend sieht (Prüfung über `statvfs`/`ST_RDONLY`). Die Standard-Compose-Datei hängt alles `:ro` ein. Wer löschen will, hängt gezielt ein Laufwerk oder Volume schreibend ein, über `IX_DELETE_ROOTS`. Alles außerhalb davon bleibt gesperrt.
+   **Zusammenspiel mit der Anmeldung:** Die Anmeldung lässt sich in `.env` mit `IX_AUTH=off` abschalten, aber nur, solange alle Laufwerke nur lesend eingebunden sind. Ist `IX_DELETE_ROOTS` gesetzt (Löschen möglich), erzwingt das die Anmeldung: `IX_AUTH=off` zusammen mit `IX_DELETE_ROOTS` ist ein **Startfehler**, und `IX_USER`/`IX_PASSWORD` sind Pflicht. Ohne `IX_DELETE_ROOTS` gibt es keine Lösch-Route. Der Server prüft das selbst beim Start, nicht nur die Oberfläche. Mit `IX_AUTH=off` entfallen auch Host-Prüfung mit Login-Pflicht und die Sperre nach Fehlversuchen. Der Origin-Check für POST bleibt. Beim Start steht eine Warnung im Protokoll.
 2. **Einschalten im UI:** Ein Einstellungsdialog mit Warnhinweis. Zum Aktivieren sind nötig:
    - das Passwort erneut eingeben,
    - einen Haken „Ich weiß, dass Löschen endgültig ist“,
@@ -184,7 +195,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 ## Änderungen am Code
 
 1. `http.rs`, `main.rs`: `--listen` erlaubt Nicht-Loopback-Adressen. Der Host-Check ist konfigurierbar (`IX_ALLOWED_HOSTS`).
-2. Neue Datei `auth.rs`: Basic Auth über `IX_USER` und `IX_PASSWORD` (oder `IX_PASSWORD_FILE`), Vergleich in konstanter Zeit, Sperre nach mehrfachen Fehlversuchen. Ohne Zugangsdaten startet der Server auf Nicht-Loopback-Adressen nicht. Alle Routen sind geschützt. POST-Anfragen prüfen zusätzlich `Origin`/`Host`.
+2. Neue Datei `auth.rs`: Basic Auth über `IX_USER` und `IX_PASSWORD` (oder `IX_PASSWORD_FILE`), Vergleich in konstanter Zeit, Sperre nach mehrfachen Fehlversuchen. Ohne Zugangsdaten startet der Server auf Nicht-Loopback-Adressen nicht, **außer** mit `IX_AUTH=off` bei rein lesendem Betrieb (Phase 7; `IX_AUTH=off` mit `IX_DELETE_ROOTS` startet nie). Alle Routen sind geschützt. POST-Anfragen prüfen zusätzlich `Origin`/`Host`.
 3. `platform.rs`: `Platform::Synology` mit Erkennung, bekannten Laufwerken und `spec_for` für `vol:`, `ext:` und `share:`.
 4. `platform.rs`, `api.rs`: `path:` nur noch unter den erkannten Roots (`..` und Symlinks auflösen).
 5. `scan.rs`: Synology-Ordner (`@eaDir`, `#snapshot`, `@sharesnap` überspringen) und die neue Hardlink-Logik.
@@ -217,10 +228,10 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 | 1 | **Dateien angelegt**; erster Build auf der DS1522+: Tests (55) und Release-Build grün, `ldd`-Prüfung grün, Export des Endimages scheiterte (`failed to get layer`), ein `COPY` statt vier hat das behoben; Image gebaut, Start scheiterte an `rslave` (Fallback mit expliziten Mounts) | Image baut, Tests im Build grün |
 | 2 | **Code fertig und gepusht:** Listener auf Nicht-Loopback nur mit Login, Basic Auth (`auth.rs`, nach 5 Fehlversuchen in 60 s 429 für 60 s), Host-Liste (`IX_ALLOWED_HOSTS`), Origin-Prüfung für POST (403); Compose mit `command`, `.env`, `.env.example`, Healthcheck per `curl`. **Offen:** Start auf der NAS, SIGTERM-Handler (bis dahin `init: true`) | 65 Tests grün, lokaler Test mit `curl`: 401/200/400/403/429 |
 | 3 | **Teil 1 fertig:** `Platform` mit Synology-Erkennung (`IX_HOST_ROOT`), Volumes, USB/SATA, Shared Folders, `ro`-Anzeige, Zeitlimit pro Laufwerk, Pfad-Beschränkung. **Teil 2 fertig:** bekannte Laufwerke (`known.rs`, `drives.json`), ein Scan pro Ziel (`persist.rs`), `/api/open`, `/api/forget`, Oberfläche. Offen: Test auf der NAS | 79 Tests grün (Fixture-`mountinfo`, erfundene Namen), dann echtes NAS |
-| 5 | **als Nächstes:** Synology-Ordner (`@eaDir`, `#snapshot`, `@sharesnap` standardmäßig ausblenden, per Schalter sichtbar; `#recycle` wird gezählt) | Fixture-Tests, Größen gegen DSM-Speicher-Manager prüfen |
-| 6 | i18n Deutsch/Englisch, UI-Feinschliff (Unraid-Texte entfernen, `app.js` meldet bei 401 noch „Your Unraid session has ended“, `index.html` hat Unraid-Texte und „Show in File Manager“) | manuelle Prüfung im Browser |
-| 4 | **Hardlinks** (zurückgestellt, Reihenfolge 5, 6, 4, 7): deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“. HFS+-Hardlink-Test auf dem alten Laufwerk ist durch die Neuformatierung hinfällig, ein Test auf ext4 genügt | Fixture-Tests, Vergleich mit `du` |
-| 7 | Löschen mit Aktivierungsdialog, Pfad-Bestätigung, Audit-Log, optional `#recycle` | Tests mit Recorder, manueller Test mit Testordner |
+| 5 | **Code fertig:** `scan::start_with(.., hide_system)` überspringt Ordner namens `@eaDir`, `#snapshot`, `@sharesnap` (Dateien gleichen Namens nicht). `POST /api/scan` nimmt `system: true`, Startseite hat dazu ein Häkchen. `#recycle` wird immer gezählt. Die ausgeblendeten Ordner fehlen in der Summe (sie weicht dann von `du` ab). Offen: Größen auf der NAS gegen DSM prüfen | 80 Tests grün (Fixture mit erfundenen Namen) |
+| 6 | **Code fertig:** `web/i18n.js` (Deutsch/Englisch, Umschalter „DE/EN“ auf Startseite und Werkzeugleiste, Vorgabe nach Browser-Sprache, Speicherung in `localStorage`), alle festen UI-Texte, Mehrzahl, Zahlen- und Zeitformat je Sprache. Unraid-Texte und „Show in File Manager“ entfernt, 401-Meldung neutral. Gruppen, Laufwerksdetails und die festen Dateiarten übersetzt die UI. **Offen:** Fehlertexte des Servers bleiben englisch (der geplante `code` fehlt noch, die Lösch-Fehler entstehen in Phase 7 neu); Dateiarten mit Eigennamen (z. B. „Matroska Video“) bleiben englisch; Aussehen im Browser ungeprüft | `node --check`, Wörterbuch-Test unter Node (beide Sprachen gleiche Schlüssel), 80 Tests grün |
+| 4 | **Hardlinks: Code fertig** (Reihenfolge 5, 6, 4, 7): deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“, Dateiformat v3. Tests: Reihenfolge, echte Größen, „gibt frei“, Speichern, API; Summe gleich `du` auf zwei echten Ordnern. **Offen:** Test auf dem echten Laufwerk, RAM bei Millionen Dateien | `cargo test` (84), `du`-Vergleich |
+| 7 | Löschen mit Aktivierungsdialog, Pfad-Bestätigung, Audit-Log, optional `#recycle`. Dazu `IX_AUTH=off` (Anmeldung abschaltbar nur ohne `IX_DELETE_ROOTS`, sonst Startfehler) | Tests mit Recorder (auch: Start mit `IX_AUTH=off` und `IX_DELETE_ROOTS` schlägt fehl), manueller Test mit Testordner |
 
 Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen sinnvollen Lösch-Dialog auf dem Backup-Laufwerk ist.
 
@@ -248,7 +259,7 @@ Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen si
 
 ## Stand und nächste Schritte
 
-**Gepusht:** Phasen 0, 1, 2, Phase 3 Teil 1 (Commit `a2f0e0f`). **Lokal fertig, noch nicht auf GitHub:** Phase 3 Teil 2 (bekannte Laufwerke, ein Scan pro Ziel, `/api/open`, `/api/forget`, Oberfläche); 79 Tests grün, `node --check web/app.js` ok. Danach folgt Phase 5.
+**Gepusht:** Phasen 0, 1, 2, Phase 3 Teil 1 (Commit `a2f0e0f`). Phase 3 Teil 2 (Commit `b8a24f3`). **Lokal fertig, noch nicht auf GitHub:** Phase 5 (Systemordner ausblenden), Phase 6 (i18n) und Phase 4 (Hardlinks); 84 Tests grün, `node --check` ok, Summe auf zwei echten Ordnern gleich `du`. Danach folgt Phase 7 (Löschen, `IX_AUTH=off`).
 
 **Zustand der NAS (Stand der letzten Meldung):** Der NAS-Neustart läuft, der festhängende Container `festive_hamilton` verschwindet damit. Das Projekt `inventoryx` ist angelegt. Auf der NAS liegt das Repo unter `/volume1/docker/inventoryx` (dort wurde `docker-compose.yml` per `sed` geändert, vor `git pull` also `git checkout docker-compose.yml`). Die Hyper-Backup-Zeitpläne sind zu deaktivieren, bis die Platten neu formatiert sind.
 

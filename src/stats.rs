@@ -39,7 +39,8 @@ fn offer(heap: &mut BinaryHeap<Reverse<(u64, Reverse<u32>)>>, size: u64, id: u32
 }
 
 /// Statistics of the files at or below `root`.
-pub fn compute(ix: &Index, root: u32) -> Stats {
+/// With `full`, every hard link counts in full.
+pub fn compute(ix: &Index, root: u32, full: bool) -> Stats {
     let mut kinds: Vec<KindStat> = Vec::new();
     let mut phys = BinaryHeap::new();
     let mut logi = BinaryHeap::new();
@@ -55,11 +56,12 @@ pub fn compute(ix: &Index, root: u32) -> Stats {
         if kinds.len() <= k { kinds.resize(k + 1, KindStat::default()); }
         let s = &mut kinds[k];
         s.kind = n.kind;
-        s.logical += n.logical;
-        s.physical += n.physical;
+        let (logical, physical) = (n.size_in(false, full), n.size_in(true, full));
+        s.logical += logical;
+        s.physical += physical;
         s.count += 1;
-        offer(&mut phys, n.physical, id, LARGEST_LIMIT);
-        offer(&mut logi, n.logical, id, LARGEST_LIMIT);
+        offer(&mut phys, physical, id, LARGEST_LIMIT);
+        offer(&mut logi, logical, id, LARGEST_LIMIT);
     }
     kinds.retain(|k| k.count > 0);
     kinds.sort_by(|a, b| b.physical.cmp(&a.physical).then(a.kind.cmp(&b.kind)));
@@ -68,7 +70,7 @@ pub fn compute(ix: &Index, root: u32) -> Stats {
 
 /// Files and folders whose name contains `query`, ignoring ASCII case, largest first.
 /// Returns at most `limit` ids and the total number of matches.
-pub fn search(ix: &Index, query: &str, physical: bool, limit: usize) -> (Vec<u32>, u64) {
+pub fn search(ix: &Index, query: &str, physical: bool, full: bool, limit: usize) -> (Vec<u32>, u64) {
     let needle = query.as_bytes().to_ascii_lowercase();
     if needle.is_empty() || ix.nodes.len() <= 1 { return (Vec::new(), 0); }
     let finder = memchr::memmem::Finder::new(&needle);
@@ -89,7 +91,7 @@ pub fn search(ix: &Index, query: &str, physical: bool, limit: usize) -> (Vec<u32
                     if !ix.nodes[id as usize].is_removed() && finder.find(ix.lower_name(id)).is_some() {
                         count += 1;
                         // +1 so that empty files still rank.
-                        offer(&mut heap, ix.nodes[id as usize].size(physical) + 1, id, limit);
+                        offer(&mut heap, ix.nodes[id as usize].size_in(physical, full) + 1, id, limit);
                     }
                 }
                 (heap, count)
@@ -118,7 +120,7 @@ mod tests {
         write(&root.join("a/two.mkv"), 5_000);
         write(&root.join("b/pic.jpg"), 700);
         let ix = scan_paths(&[&root]);
-        let st = compute(&ix, 0);
+        let st = compute(&ix, 0, false);
         assert_eq!(st.kinds.iter().map(|k| k.logical).sum::<u64>(), ix.nodes[0].logical);
         assert_eq!(st.kinds.iter().map(|k| k.count).sum::<u64>(), 3);
         assert_eq!(ix.kinds.name(st.kinds[0].kind), "Matroska Video");
@@ -126,7 +128,7 @@ mod tests {
         let names: Vec<&[u8]> = st.largest_logical.iter().map(|&i| ix.name(i)).collect();
         assert_eq!(names, vec![&b"one.mkv"[..], b"two.mkv", b"pic.jpg"]);
         let a = find(&ix, 0, b"a").unwrap();
-        assert_eq!(compute(&ix, a).kinds.len(), 1);
+        assert_eq!(compute(&ix, a, false).kinds.len(), 1);
     }
 
     #[test]
@@ -143,9 +145,9 @@ mod tests {
         assert_eq!(ix.nodes[0].files, 2);
         assert_eq!(ix.nodes[a as usize].logical, 9_000);
         assert_eq!(ix.live_children(a).count(), 1);
-        assert_eq!(search(&ix, "two", false, 10).1, 0);
-        assert_eq!(search(&ix, "sub", false, 10).1, 0);
-        let st = compute(&ix, 0);
+        assert_eq!(search(&ix, "two", false, false, 10).1, 0);
+        assert_eq!(search(&ix, "sub", false, false, 10).1, 0);
+        let st = compute(&ix, 0, false);
         assert_eq!(st.kinds.iter().map(|k| k.count).sum::<u64>(), 2);
         assert_eq!(st.kinds.iter().map(|k| k.logical).sum::<u64>(), 9_700);
         // removing twice, or the root, changes nothing
@@ -165,15 +167,15 @@ mod tests {
         write(&root.join("notes.txt"), 50);
         write(&root.join("empty-img"), 0);
         let ix = scan_paths(&[&root]);
-        let (hits, total) = search(&ix, "IMG", false, 10);
+        let (hits, total) = search(&ix, "IMG", false, false, 10);
         assert_eq!(total, 3);
         assert_eq!(ix.name(hits[0]), b"img_002.jpg");
         assert_eq!(ix.name(hits[1]), b"IMG_001.JPG");
         assert_eq!(ix.name(hits[2]), b"empty-img");
-        let (hits, _) = search(&ix, "holiday", false, 10);
+        let (hits, _) = search(&ix, "holiday", false, false, 10);
         assert_eq!(ix.name(hits[0]), b"Holiday");
-        assert_eq!(search(&ix, "", false, 10).1, 0);
-        assert_eq!(search(&ix, "img", false, 1).0.len(), 1);
-        assert_eq!(search(&ix, "zzz", false, 10).0.len(), 0);
+        assert_eq!(search(&ix, "", false, false, 10).1, 0);
+        assert_eq!(search(&ix, "img", false, false, 1).0.len(), 1);
+        assert_eq!(search(&ix, "zzz", false, false, 10).0.len(), 0);
     }
 }

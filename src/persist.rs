@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"IXINDEX\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER: usize = 40;
 const VALID_AT: u64 = 8;
 
@@ -92,6 +92,9 @@ fn encode(ix: &Index, target: &str) -> Vec<u8> {
     let raw = unsafe { std::slice::from_raw_parts(ix.nodes.as_ptr() as *const u8, node_bytes) };
     put(&mut p, raw);
     put(&mut p, &ix.names);
+    // The link table is plain integers too (see `LinkRec`).
+    let link_bytes = ix.links.len() * std::mem::size_of::<LinkRec>();
+    put(&mut p, unsafe { std::slice::from_raw_parts(ix.links.as_ptr() as *const u8, link_bytes) });
 
     let mut out = Vec::with_capacity(HEADER + p.len());
     out.extend_from_slice(MAGIC);
@@ -153,13 +156,25 @@ fn decode(buf: &[u8]) -> Option<(Index, String)> {
         nodes.set_len(count);
     }
     let names = r.bytes()?.to_vec();
+    let raw = r.bytes()?;
+    let size = std::mem::size_of::<LinkRec>();
+    if raw.len() % size != 0 { return None; }
+    let count = raw.len() / size;
+    let mut links: Vec<LinkRec> = Vec::with_capacity(count);
+    // Every bit pattern is a valid LinkRec; `is_consistent` checks the node ids.
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), links.as_mut_ptr() as *mut u8, raw.len());
+        links.set_len(count);
+    }
     let lower = names.to_ascii_lowercase();
     let kind_count = kinds.len();
-    let ix = Index {
+    let mut ix = Index {
         nodes, names, lower, kinds: Arc::new(KindTable::with_names(kinds)), label, display_root,
-        sources, unreadable, finished, duration, fs_total, fs_free,
+        sources, unreadable, finished, duration, fs_total, fs_free, links, link_by_node: Vec::new(),
     };
-    ix.is_consistent(kind_count).then_some((ix, target))
+    if !ix.is_consistent(kind_count) { return None; }
+    ix.index_links();
+    Some((ix, target))
 }
 
 /// Only a file this program's own user wrote, that nobody else can write to.
@@ -244,7 +259,7 @@ mod tests {
             assert_eq!(back.real_path(id), ix.real_path(id));
             assert_eq!(back.kinds.name(back.nodes[id as usize].kind), ix.kinds.name(ix.nodes[id as usize].kind));
         }
-        assert_eq!(crate::stats::search(&back, "MKV", false, 10).1, 2);
+        assert_eq!(crate::stats::search(&back, "MKV", false, false, 10).1, 2);
         // a file others could have written is not trusted
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -253,6 +268,26 @@ mod tests {
         // saving again over the old file works
         save(&store, &ix, "share:Media").unwrap();
         assert!(load(&store, "share:Media").is_some());
+    }
+
+    #[test]
+    fn hard_links_survive_saving() {
+        let root = fixture("persist-links");
+        write(&root.join("a/f"), 5_000);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a/f"), root.join("b/f")).unwrap();
+        let ix = scan_paths(&[&root]);
+        let store = fixture("persist-links-store");
+        save(&store, &ix, "path:x").unwrap();
+        let (back, _) = load(&store, "path:x").unwrap();
+        assert_eq!(back.links.len(), 2);
+        let b = find(&back, 0, b"b").unwrap();
+        let dup = find(&back, b, b"f").unwrap();
+        assert_eq!(back.link_group(dup).len(), 2);
+        assert_eq!(back.nodes[dup as usize].full_logical, 5_000);
+        assert_eq!(back.nodes[dup as usize].logical, 0);
+        assert_eq!(back.nodes[0].full_logical, 10_000);
+        assert_eq!(back.freed(0).0, 5_000);
     }
 
     #[test]

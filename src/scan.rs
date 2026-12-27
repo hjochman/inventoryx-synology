@@ -1,7 +1,8 @@
 // InventoryX — parallel directory scanner.
 //
 // Reads only. Several sources (for example the same share on several disks) are merged
-// into one tree. Hard links are counted once; other filesystems are not entered, except
+// into one tree. Hard links are counted once (decided after the scan, in path order, so the
+// result does not depend on which thread was faster); other filesystems are not entered, except
 // btrfs subvolumes and ZFS child datasets of the filesystem being scanned.
 // GPL-3.0-or-later.
 
@@ -117,6 +118,8 @@ struct Entry {
     name_off: u32,
     files: u32,
     subdir: u32,
+    /// For a file with several hard links: its place in the link table, else `NONE`.
+    link: u32,
     name_len: u16,
     kind: u16,
     flags: u8,
@@ -131,6 +134,8 @@ struct DirOut {
     own_physical: u64,
     names: Vec<u8>,
     entries: Vec<Entry>,
+    /// Files here with several links: (device, inode, links, index into `entries`).
+    links: Vec<(u64, u64, u32, u32)>,
 }
 
 impl DirOut {
@@ -248,10 +253,14 @@ pub fn unescape(field: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Synology's own folders: thumbnails (`@eaDir`), snapshots (`#snapshot`, `@sharesnap`).
+/// `#recycle` is not listed here on purpose; the recycle bin holds real files and counts.
+const SYSTEM_DIRS: [&[u8]; 3] = [b"@eaDir", b"#snapshot", b"@sharesnap"];
+
 struct Shared {
+    hide_system: bool,
     queue: Queue,
     next_dir: AtomicU32,
-    hardlinks: Vec<Mutex<HashSet<(u64, u64)>>>,
     kinds: Arc<KindTable>,
     policy: MountPolicy,
     root_fs: Vec<FsInfo>,
@@ -286,7 +295,7 @@ fn worker(sh: &Shared) -> Vec<DirOut> {
 fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut HashMap<Vec<u8>, u16>) -> DirOut {
     let mut d = DirOut {
         id: task.dir, parent: task.parent, parent_entry: task.parent_entry, source: task.source,
-        unreadable: false, own_physical: task.own_physical, names: Vec::new(), entries: Vec::new(),
+        unreadable: false, own_physical: task.own_physical, names: Vec::new(), entries: Vec::new(), links: Vec::new(),
     };
     if let Ok(mut cur) = sh.progress.current.try_lock() {
         *cur = task.path.to_string_lossy().into_owned();
@@ -296,6 +305,7 @@ fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut Hash
         Err(_) => { d.unreadable = true; return d; }
     };
     let (mut files, mut bytes) = (0u64, 0u64);
+    let (mut linked, mut linked_share) = (0u64, 0f64);
     let mut new_tasks = 0usize;
     for (n, ent) in iter.enumerate() {
         // A single folder can hold millions of entries; stay responsive to Cancel.
@@ -307,9 +317,10 @@ fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut Hash
         let name = os_name.as_bytes();
         if name.len() > u16::MAX as usize { continue; }
         let ft = md.file_type();
+        if sh.hide_system && ft.is_dir() && SYSTEM_DIRS.contains(&name) { continue; }
         let mut e = Entry {
             logical: 0, physical: 0, mtime: md.mtime().clamp(0, u32::MAX as i64) as u32,
-            name_off: d.names.len() as u32, files: 0, subdir: NONE,
+            name_off: d.names.len() as u32, files: 0, subdir: NONE, link: NONE,
             name_len: name.len() as u16, kind: kinds::OTHER_FILE, flags: 0,
         };
         d.names.extend_from_slice(name);
@@ -347,13 +358,15 @@ fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut Hash
                     },
                 };
                 if md.nlink() > 1 {
-                    let key = (md.dev(), md.ino());
-                    let shard = &sh.hardlinks[(md.ino() as usize) % sh.hardlinks.len()];
-                    if !shard.lock().unwrap().insert(key) {
-                        e.flags |= F_HARDLINK_DUP;
-                        e.logical = 0;
-                        e.physical = 0;
-                    }
+                    d.links.push((md.dev(), md.ino(), md.nlink().min(u32::MAX as u64) as u32, d.entries.len() as u32));
+                    // Progress is measured against what the filesystem reports, which counts an
+                    // inode once; each of its links brings its share.
+                    linked += 1;
+                    linked_share += 1.0 / md.nlink() as f64;
+                    bytes += e.physical / md.nlink();
+                    files += 1;
+                    d.entries.push(e);
+                    continue;
                 }
             }
             files += 1;
@@ -366,7 +379,7 @@ fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut Hash
     sh.progress.bytes.fetch_add(bytes, Relaxed);
     sh.progress.dirs.fetch_add(1, Relaxed);
     if let Some(sp) = sh.per_source.get(task.source as usize) {
-        sp.entries.fetch_add(files + 1, Relaxed);
+        sp.entries.fetch_add(files - linked + linked_share.round() as u64 + 1, Relaxed);
         sp.bytes.fetch_add(bytes, Relaxed);
     }
     d
@@ -403,6 +416,12 @@ fn fs_usage(path: &[u8]) -> (u64, u64) {
 }
 
 pub fn start(spec: ScanSpec, kinds: Arc<KindTable>, progress: Arc<Progress>) -> Result<Index, ScanError> {
+    start_with(spec, kinds, progress, false)
+}
+
+/// Like [`start`]; with `hide_system` the Synology folders in `SYSTEM_DIRS` are left out.
+pub fn start_with(spec: ScanSpec, kinds: Arc<KindTable>, progress: Arc<Progress>, hide_system: bool)
+    -> Result<Index, ScanError> {
     let began = Instant::now();
     let policy = MountPolicy::load();
     let mut roots = Vec::new();
@@ -442,12 +461,12 @@ pub fn start(spec: ScanSpec, kinds: Arc<KindTable>, progress: Arc<Progress>) -> 
     let per_source = Arc::new(per_source);
     *progress.sources.lock().unwrap() = per_source.clone();
     let sh = Shared {
+        hide_system,
         queue: Queue {
             pending: AtomicUsize::new(n_roots), idle: AtomicUsize::new(0),
             tasks: Mutex::new(roots), cv: Condvar::new(),
         },
         next_dir: AtomicU32::new(n_roots as u32),
-        hardlinks: (0..64).map(|_| Mutex::new(HashSet::new())).collect(),
         kinds: kinds.clone(), policy, root_fs, progress: progress.clone(), per_source,
     };
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 32);
@@ -463,12 +482,68 @@ pub fn start(spec: ScanSpec, kinds: Arc<KindTable>, progress: Arc<Progress>) -> 
         let id = d.id as usize;
         dirs[id] = Some(d);
     }
-    build(spec, sources, dirs, n_roots, kinds, fs_total, fs_free, began.elapsed())
+    let links = assign_links(&mut dirs, n_roots);
+    build(spec, sources, dirs, links, n_roots, kinds, fs_total, fs_free, began.elapsed())
+}
+
+/// Decides which link of every multiply-linked file counts, after the scan and in path
+/// order (the first path alphabetically), so the same data always gives the same sizes
+/// whatever the threads did. The others are marked `F_HARDLINK_DUP`; all keep their real
+/// size. Returns the link table (one record per link, the counting one first within its
+/// inode); `node` is filled in by `build`.
+fn assign_links(dirs: &mut [Option<DirOut>], n_roots: usize) -> Vec<LinkRec> {
+    struct Rec { dev: u64, ino: u64, nlink: u32, dir: u32, entry: u32 }
+    struct Frame { dir: u32, order: Vec<u32>, next: usize }
+    if dirs.iter().flatten().all(|d| d.links.is_empty()) { return Vec::new(); }
+
+    // Depth first, each folder's sub-folders and linked files by name: the order of the paths.
+    let frame = |dirs: &[Option<DirOut>], id: u32| -> Frame {
+        let mut order: Vec<u32> = Vec::new();
+        if let Some(d) = &dirs[id as usize] {
+            order.extend(d.links.iter().map(|l| l.3));
+            order.extend(d.entries.iter().enumerate().filter(|(_, e)| e.subdir != NONE).map(|(i, _)| i as u32));
+            order.sort_by(|&a, &b| d.name(&d.entries[a as usize]).cmp(d.name(&d.entries[b as usize])));
+        }
+        Frame { dir: id, order, next: 0 }
+    };
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    for root in 0..n_roots as u32 {
+        stack.push(frame(dirs, root));
+        while let Some(top) = stack.last_mut() {
+            let Some(&ei) = top.order.get(top.next) else { stack.pop(); continue };
+            top.next += 1;
+            let dir = top.dir;
+            let d = dirs[dir as usize].as_ref().unwrap();
+            let sub = d.entries[ei as usize].subdir;
+            if sub != NONE {
+                stack.push(frame(dirs, sub));
+            } else if let Ok(at) = d.links.binary_search_by_key(&ei, |l| l.3) {
+                let (dev, ino, nlink, _) = d.links[at];
+                recs.push(Rec { dev, ino, nlink, dir, entry: ei });
+            }
+        }
+    }
+    // Stable: within one inode the records stay in path order.
+    recs.sort_by_key(|r| (r.dev, r.ino));
+
+    let mut table = Vec::with_capacity(recs.len());
+    for (i, r) in recs.iter().enumerate() {
+        let first = i == 0 || (recs[i - 1].dev, recs[i - 1].ino) != (r.dev, r.ino);
+        table.push(LinkRec { dev: r.dev, ino: r.ino, nlink: r.nlink, node: 0 });
+        let e = &mut dirs[r.dir as usize].as_mut().unwrap().entries[r.entry as usize];
+        e.link = i as u32;
+        if !first { e.flags |= F_HARDLINK_DUP; }
+    }
+    table
 }
 
 struct Item {
     logical: u64,
     physical: u64,
+    full_logical: u64,
+    full_physical: u64,
+    link: u32,
     mtime: u32,
     files: u32,
     dir: u32,
@@ -480,8 +555,18 @@ struct Item {
     source: u8,
 }
 
+/// What a directory entry adds to its folder: a linked file that does not count adds nothing.
+fn counted(e: &Entry) -> (u64, u64) {
+    if e.flags & F_HARDLINK_DUP != 0 { (0, 0) } else { (e.logical, e.physical) }
+}
+
+/// What an entry adds with every link counted in full; `full` holds the totals of the folders below.
+fn full_of(e: &Entry, full: &[(u64, u64)]) -> (u64, u64) {
+    if e.flags & F_DIR != 0 && e.subdir != NONE { full[e.subdir as usize] } else { (e.logical, e.physical) }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_roots: usize,
+fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, mut links: Vec<LinkRec>, n_roots: usize,
          kinds: Arc<KindTable>, fs_total: u64, fs_free: u64, duration: Duration) -> Result<Index, ScanError> {
     // Node ids and name offsets are 32-bit.
     let entries: u64 = dirs.iter().flatten().map(|d| d.entries.len() as u64).sum();
@@ -490,18 +575,26 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
         return Err(ScanError::TooLarge);
     }
     // Totals, bottom-up. A directory's id is always greater than its parent's.
+    // `full` counts every hard link; the plain totals count the linked file once.
     let mut totals = vec![(0u64, 0u64, 0u32); dirs.len()];
+    let mut full = vec![(0u64, 0u64); dirs.len()];
     let mut unreadable = 0u32;
     for id in (0..dirs.len()).rev() {
         let Some(d) = &dirs[id] else { continue };
         if d.unreadable { unreadable += 1; }
         let mut t = (0u64, d.own_physical, 0u32);
+        let mut f = (0u64, d.own_physical);
         for e in &d.entries {
-            t.0 = t.0.saturating_add(e.logical);
-            t.1 = t.1.saturating_add(e.physical);
+            let (l, p) = counted(e);
+            t.0 = t.0.saturating_add(l);
+            t.1 = t.1.saturating_add(p);
             t.2 = t.2.saturating_add(e.files);
+            let (fl, fp) = full_of(e, &full);
+            f.0 = f.0.saturating_add(fl);
+            f.1 = f.1.saturating_add(fp);
         }
         totals[id] = t;
+        full[id] = f;
         let (parent, pe, bad) = (d.parent, d.parent_entry, d.unreadable);
         if parent != NONE {
             if let Some(p) = &mut dirs[parent as usize] {
@@ -522,10 +615,14 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
     let label = &label[..label.len().min(1000)];
     names.extend_from_slice(label);
     let mut root = Node {
-        logical: 0, physical: 0, name_off: 0, parent: 0, first_child: 0, child_count: 0, files: 0,
+        logical: 0, physical: 0, full_logical: 0, full_physical: 0, name_off: 0, parent: 0, first_child: 0, child_count: 0, files: 0,
         mtime: 0, name_len: label.len() as u16, kind: kinds::FOLDER, flags: F_DIR,
-        source: if n_roots == 1 { 0 } else { SOURCE_MERGED }, reserved: 0,
+        source: if n_roots == 1 { 0 } else { SOURCE_MERGED }, nlink: 0,
     };
+    for f in &full[..n_roots] {
+        root.full_logical = root.full_logical.saturating_add(f.0);
+        root.full_physical = root.full_physical.saturating_add(f.1);
+    }
     for t in &totals[..n_roots] {
         root.logical = root.logical.saturating_add(t.0);
         root.physical = root.physical.saturating_add(t.1);
@@ -552,6 +649,9 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
                         let it = &mut items[at];
                         it.logical = it.logical.saturating_add(e.logical);
                         it.physical = it.physical.saturating_add(e.physical);
+                        let (fl, fp) = full_of(e, &full);
+                        it.full_logical = it.full_logical.saturating_add(fl);
+                        it.full_physical = it.full_physical.saturating_add(fp);
                         it.files = it.files.saturating_add(e.files);
                         it.mtime = it.mtime.max(e.mtime);
                         it.flags |= e.flags;
@@ -568,8 +668,10 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
                     }
                     by_name.insert(d.name(e), items.len());
                 }
+                let (l, p) = counted(e);
+                let (fl, fp) = full_of(e, &full);
                 let mut it = Item {
-                    logical: e.logical, physical: e.physical, mtime: e.mtime, files: e.files, dir: did, entry: i as u32,
+                    logical: l, physical: p, full_logical: fl, full_physical: fp, link: e.link, mtime: e.mtime, files: e.files, dir: did, entry: i as u32,
                     sub_start: NONE, sub_len: 0, kind: e.kind, flags: e.flags, source: d.source,
                 };
                 if e.subdir != NONE {
@@ -593,10 +695,15 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
         for it in &items {
             let name = name_of(it);
             let id = nodes.len() as u32;
+            let nlink = if it.link == NONE { 0 } else {
+                links[it.link as usize].node = id;
+                links[it.link as usize].nlink.min(u16::MAX as u32) as u16
+            };
             nodes.push(Node {
-                logical: it.logical, physical: it.physical, name_off: names.len() as u32, parent: node_id,
+                logical: it.logical, physical: it.physical, full_logical: it.full_logical,
+                full_physical: it.full_physical, name_off: names.len() as u32, parent: node_id,
                 first_child: 0, child_count: 0, files: it.files, mtime: it.mtime, name_len: name.len() as u16,
-                kind: it.kind, flags: it.flags, source: it.source, reserved: 0,
+                kind: it.kind, flags: it.flags, source: it.source, nlink,
             });
             names.extend_from_slice(name);
             if it.sub_len > 0 {
@@ -613,10 +720,13 @@ fn build(spec: ScanSpec, sources: Vec<Source>, mut dirs: Vec<Option<DirOut>>, n_
     }
     drop(dirs);
     let lower = names.to_ascii_lowercase();
-    Ok(Index {
+    let mut ix = Index {
         nodes, names, lower, kinds, label: spec.label, display_root: spec.display_root, sources,
-        unreadable, finished: SystemTime::now(), duration, fs_total, fs_free,
-    })
+        unreadable, finished: SystemTime::now(), duration, fs_total, fs_free, links,
+        link_by_node: Vec::new(),
+    };
+    ix.index_links();
+    Ok(ix)
 }
 
 #[cfg(test)]
@@ -706,6 +816,61 @@ mod tests {
     }
 
     #[test]
+    fn hard_link_counts_in_path_order_and_keeps_real_sizes() {
+        let root = fixture("hl-order");
+        write(&root.join("b/f"), 8_000);
+        std::fs::create_dir_all(root.join("a/sub")).unwrap();
+        std::fs::hard_link(root.join("b/f"), root.join("a/sub/f")).unwrap();
+        std::fs::hard_link(root.join("b/f"), root.join("c-f")).unwrap();
+        write(&root.join("a/other"), 100);
+        let first = scan_paths(&[&root]);
+        let sizes = |ix: &Index| ix.nodes.iter().map(|n| (n.logical, n.physical, n.full_logical, n.full_physical, n.flags, n.nlink)).collect::<Vec<_>>();
+        // The same data always gives the same answer, whichever thread was faster.
+        for _ in 0..8 { assert_eq!(sizes(&scan_paths(&[&root])), sizes(&first)); }
+        let a = find(&first, 0, b"a").unwrap();
+        let sub = find(&first, a, b"sub").unwrap();
+        let counted = find(&first, sub, b"f").unwrap();
+        let b = find(&first, 0, b"b").unwrap();
+        let dup = find(&first, b, b"f").unwrap();
+        // `a/sub/f` comes first in path order, so it counts; the others have size 0 but keep their own.
+        assert_eq!(first.nodes[counted as usize].logical, 8_000);
+        assert_eq!(first.nodes[counted as usize].flags & F_HARDLINK_DUP, 0);
+        assert_eq!(first.nodes[dup as usize].logical, 0);
+        assert_eq!(first.nodes[dup as usize].full_logical, 8_000);
+        assert!(first.nodes[dup as usize].flags & F_HARDLINK_DUP != 0);
+        assert_eq!(first.nodes[dup as usize].nlink, 3);
+        assert_eq!(first.nodes[0].logical, 8_100);
+        assert_eq!(first.nodes[0].full_logical, 24_100);
+        assert_eq!(first.nodes[a as usize].logical, 8_100);
+        assert_eq!(first.nodes[b as usize].logical, 0);
+        assert_eq!(first.nodes[b as usize].full_logical, 8_000);
+        assert_eq!(first.nodes[0].files, 4);
+        // The table lists the group, counting link first.
+        let group = first.link_group(dup);
+        assert_eq!(group.len(), 3);
+        assert_eq!(group[0].node, counted);
+        assert!(group.iter().all(|r| r.nlink == 3));
+        assert!(first.link_group(find(&first, a, b"other").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn freed_space_counts_only_files_whose_links_are_all_inside() {
+        let root = fixture("hl-freed");
+        write(&root.join("a/own"), 1_000);
+        write(&root.join("a/shared"), 4_000);
+        write(&root.join("a/pair1"), 2_000);
+        std::fs::hard_link(root.join("a/pair1"), root.join("a/pair2")).unwrap();
+        std::fs::hard_link(root.join("a/shared"), root.join("b-shared")).unwrap();
+        let ix = scan_paths(&[&root]);
+        let a = find(&ix, 0, b"a").unwrap();
+        let (l, _) = ix.freed(a);
+        // own (1000) and both links of pair (2000, counted once); `shared` also lives in b-shared.
+        assert_eq!(l, 3_000);
+        assert_eq!(ix.freed(0).0, 7_000);
+        assert_eq!(ix.freed(find(&ix, 0, b"b-shared").unwrap()).0, 0);
+    }
+
+    #[test]
     fn sources_merge_by_name_case_sensitively() {
         let d1 = fixture("d1");
         let d2 = fixture("d2");
@@ -771,6 +936,32 @@ mod tests {
             sources: vec![Source { label: "s".into(), path: b"/definitely/not/here".to_vec() }] };
         assert!(matches!(start(spec, Arc::new(KindTable::new()), Arc::new(Progress::default())),
                          Err(ScanError::NoSources(_))));
+    }
+
+    #[test]
+    fn synology_system_folders_are_hidden_on_request() {
+        let root = fixture("system-dirs");
+        write(&root.join("docs/a.txt"), 10);
+        write(&root.join("docs/@eaDir/a.txt/thumb.jpg"), 100);
+        write(&root.join("#snapshot/GMT/old.bin"), 1000);
+        write(&root.join("@sharesnap/s.bin"), 1000);
+        write(&root.join("#recycle/gone.bin"), 20);
+        write(&root.join("@eaDir"), 5); // a plain file with that name is an ordinary file
+        let spec = || ScanSpec { label: "t".into(), display_root: b"/".to_vec(),
+            sources: vec![Source { label: "s".into(), path: root.as_os_str().as_bytes().to_vec() }] };
+        let run = |hide| start_with(spec(), Arc::new(KindTable::new()), Arc::new(Progress::default()), hide).unwrap();
+        let names = |ix: &Index| (0..ix.nodes.len() as u32).map(|n| ix.name(n).to_vec()).collect::<Vec<_>>();
+        let all = names(&run(false));
+        for n in [&b"@eaDir"[..], b"#snapshot", b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin"] {
+            assert!(all.iter().any(|x| x == n), "{} missing without hiding", String::from_utf8_lossy(n));
+        }
+        let hidden = names(&run(true));
+        for n in [&b"#snapshot"[..], b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin"] {
+            assert!(!hidden.iter().any(|x| x == n), "{} still listed", String::from_utf8_lossy(n));
+        }
+        for n in [&b"#recycle"[..], b"gone.bin", b"a.txt", b"@eaDir"] {
+            assert!(hidden.iter().any(|x| x == n), "{} should stay", String::from_utf8_lossy(n));
+        }
     }
 
     const TABLE: &[u8] = b"\

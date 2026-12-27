@@ -25,6 +25,7 @@ const S = {
   physical: prefs.get('physical', true),
   free: prefs.get('free', false),
   other: prefs.get('other', false),
+  links: prefs.get('links', false),   // count every hard link in full
   mapToken: 0,
 };
 
@@ -36,35 +37,35 @@ async function api(path, params, body) {
     body: JSON.stringify(body),
   };
   const res = await fetch('api/' + path + qs, init);
-  if (res.status === 401 || res.redirected) throw new Error('Your Unraid session has ended. Reload the page to log in.');
+  if (res.status === 401 || res.redirected) throw new Error(t('err.session'));
   if (path === 'treemap' && res.ok) return res.arrayBuffer();
   let data = null;
   try { data = await res.json(); } catch { /* not JSON */ }
-  if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
-  // Unraid answers a refused request with an empty page; never mistake that for success.
-  if (data == null) throw new Error('The server did not accept the request. Reload the page and try again.');
+  if (!res.ok) throw new Error((data && data.error) || t('err.http', { status: res.status }));
+  // A refused request can come back as an empty page; never mistake that for success.
+  if (data == null) throw new Error(t('err.refused'));
   return data;
 }
 
 function fmtSize(bytes) {
-  if (bytes < 1000) return `${bytes} bytes`;
+  if (bytes < 1000) return `${fmtNum(bytes)} ${lang === 'de' ? 'Bytes' : 'bytes'}`;
   const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
   let v = bytes, u = -1;
   do { v /= 1000; u++; } while (v >= 999.5 && u < units.length - 1);
-  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[u]}`;
+  return `${fmtNum(v, v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[u]}`;
 }
-const fmtCount = n => Number(n).toLocaleString();
-const nodeSize = n => S.physical ? n.physical : n.logical;
+const fmtCount = n => fmtNum(Number(n));
+const nodeSize = n => S.links ? (S.physical ? n.full_physical : n.full_logical) : (S.physical ? n.physical : n.logical);
 const css = c => c ? `rgb(${c.map(v => Math.round(Math.min(1, v) * 255)).join(',')})` : '#999';
 const kindColor = k => css(S.kinds.colors[k]);
-const kindName = k => S.kinds.names[k] || 'Other';
+const kindName = k => tKind(S.kinds.names[k] || 'Other');
 
 function ago(unixSeconds) {
   const s = Math.max(0, Date.now() / 1000 - unixSeconds);
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return `${Math.floor(s / 86400)} days ago`;
+  if (s < 60) return t('ago.now');
+  if (s < 3600) return t('ago.min', { n: Math.floor(s / 60) });
+  if (s < 86400) return t('ago.h', { n: Math.floor(s / 3600) });
+  return t('ago.d', { n: Math.floor(s / 86400) });
 }
 
 function show(view) {
@@ -81,16 +82,16 @@ async function loadTargets() {
     if (!targets.length) {
       const p = document.createElement('p');
       p.className = 'dim';
-      p.textContent = 'No disks are mounted. If the array is stopped, start it, or enter a folder below.';
+      p.textContent = t('start.none');
       box.appendChild(p);
     }
     let group = null, cards = null;
-    for (const t of targets) {
-      if (t.group !== group) {
-        group = t.group;
+    for (const d of targets) {
+      if (d.group !== group) {
+        group = d.group;
         const h = document.createElement('h2');
         h.className = 'group-title';
-        h.textContent = group;
+        h.textContent = tGroup(group);
         cards = document.createElement('div');
         cards.className = 'cards';
         box.append(h, cards);
@@ -98,37 +99,37 @@ async function loadTargets() {
       const wrap = document.createElement('div');
       wrap.className = 'card-wrap';
       // A drive seen before that is not connected now: shown grey, only its saved scan can be opened.
-      const gone = t.present === false;
+      const gone = d.present === false;
       const card = document.createElement(gone ? 'div' : 'button');
       card.className = 'card' + (gone ? ' gone' : '');
       const name = document.createElement('span');
       name.className = 'card-name';
-      name.textContent = t.label;
+      name.textContent = d.label;
       const detail = document.createElement('span');
       detail.className = 'card-detail';
       card.append(name, detail);
       if (gone) {
-        detail.textContent = `Not connected${t.total > 0 ? ', ' + fmtSize(t.total) : ''}, last seen ${ago(t.last_seen)}`;
-      } else if (t.total > 0) {
-        const used = t.total - t.free;
-        detail.textContent = `${fmtSize(used)} used of ${fmtSize(t.total)}`;
+        detail.textContent = t('card.gone', { size: d.total > 0 ? ', ' + fmtSize(d.total) : '', ago: ago(d.last_seen) });
+      } else if (d.total > 0) {
+        const used = d.total - d.free;
+        detail.textContent = t('card.used', { used: fmtSize(used), total: fmtSize(d.total) });
         const meter = document.createElement('div');
-        meter.className = 'meter' + (used / t.total > 0.9 ? ' high' : '');
+        meter.className = 'meter' + (used / d.total > 0.9 ? ' high' : '');
         const fill = document.createElement('div');
-        fill.style.width = (used / t.total * 100).toFixed(1) + '%';
+        fill.style.width = (used / d.total * 100).toFixed(1) + '%';
         meter.appendChild(fill);
         card.appendChild(meter);
-        card.title = t.detail;
+        card.title = tDetail(d.detail);
       } else {
-        detail.textContent = t.detail;
+        detail.textContent = tDetail(d.detail);
       }
       wrap.appendChild(card);
-      if (!gone) card.addEventListener('click', () => startScan(t.id, t.label));
-      if (t.saved || gone) {
+      if (!gone) card.addEventListener('click', () => startScan(d.id, d.label));
+      if (d.saved || gone) {
         const extra = document.createElement('div');
         extra.className = 'card-extra';
-        if (t.saved) extra.appendChild(smallButton(`Open last scan (${ago(t.saved.finished)})`, () => openSaved(t.id)));
-        if (gone) extra.appendChild(smallButton('Forget', () => forgetDrive(t.id, t.label)));
+        if (d.saved) extra.appendChild(smallButton(t('card.open', { ago: ago(d.saved.finished) }), () => openSaved(d.id)));
+        if (gone) extra.appendChild(smallButton(t('card.forget'), () => forgetDrive(d.id, d.label)));
         wrap.appendChild(extra);
       }
       cards.appendChild(wrap);
@@ -159,7 +160,7 @@ async function openSaved(target) {
 }
 
 async function forgetDrive(target, label) {
-  if (!confirm(`Forget ${label}? Its saved scan is removed from this server. The drive itself is not touched.`)) return;
+  if (!confirm(t('card.forgetAsk', { label }))) return;
   startError('');
   try {
     await api('forget', null, { target });
@@ -176,10 +177,10 @@ function startError(message) {
 
 async function startScan(target, label) {
   if (S.scan && S.scan.target !== target &&
-      !confirm(`Scan ${label || target}? This replaces the current scan of ${S.scan.label}.`)) return;
+      !confirm(t('scan.replace', { label: label || target, current: S.scan.label }))) return;
   startError('');
   try {
-    await api('scan', null, { target });
+    await api('scan', null, { target, system: $('show-system').checked });
     S.showStart = false;
     S.scan = null;
     await poll(true);
@@ -225,13 +226,13 @@ function showProgress(p) {
   bar.classList.toggle('indeterminate', !known);
   bar.style.width = known ? (p.fraction * 100).toFixed(1) + '%' : '';
   let text = '';
-  if (p.cancelling) text = 'Stopping…';
+  if (p.cancelling) text = t('scan.stopping');
   else if (known) {
     text = `${Math.floor(p.fraction * 100)}%`;
-    text += p.eta_ms == null ? ' · estimating time left…'
-      : p.eta_ms < 5000 ? ' · almost done' : ` · about ${fmtDuration(p.eta_ms)} left`;
+    text += p.eta_ms == null ? t('scan.estimating')
+      : p.eta_ms < 5000 ? t('scan.almost') : t('scan.left', { t: fmtDuration(p.eta_ms) });
   } else {
-    text = 'Scanning a folder, so the total is not known in advance.';
+    text = t('scan.unknownTotal');
   }
   $('scan-eta').textContent = text;
 
@@ -254,15 +255,15 @@ function showProgress(p) {
     const meter = box.children[i * 3 + 1], num = box.children[i * 3 + 2];
     meter.firstChild.style.width = s.fraction == null ? '0' : (s.fraction * 100).toFixed(1) + '%';
     meter.style.visibility = s.fraction == null ? 'hidden' : '';
-    num.textContent = s.fraction != null && s.fraction >= 1 ? 'done'
-      : `${fmtCount(s.entries)} items · ${fmtSize(s.bytes)}`;
+    num.textContent = s.fraction != null && s.fraction >= 1 ? t('scan.done')
+      : t('scan.items', { n: fmtCount(s.entries), size: fmtSize(s.bytes) });
   });
 }
 async function applyStatus(st) {
   if (st.state === 'scanning') {
     show('scanning');
     const p = st.progress;
-    $('scan-title').textContent = `Scanning ${p.label}…`;
+    $('scan-title').textContent = t('scan.title', { label: p.label });
     $('scan-files').textContent = fmtCount(p.files);
     $('scan-dirs').textContent = fmtCount(p.dirs);
     $('scan-bytes').textContent = fmtSize(p.bytes);
@@ -311,7 +312,6 @@ async function openScan(scan) {
   S.kinds = await api('kinds');
   const root = await api('node', { id: 0 });
   await outline.setRoot(root.node);
-  $('tb-browse').hidden = S.status.platform !== 'unraid';
   updateNotice();
   await setCrumbs();
   updateStatusBar();
@@ -320,18 +320,16 @@ async function openScan(scan) {
   requestAnimationFrame(loadMap);
 }
 
-const NO_TRASH = 'Unraid has no trash. This will be gone for good and cannot be undone.';
-
 function updateNotice() {
   const s = S.scan;
   if (!s) return;
   const lines = [];
-  if (s.zfs) lines.push('This scan includes ZFS, which InventoryX has not been tested on. Sizes and free space may be wrong, and snapshots are not counted.');
+  if (s.zfs) lines.push(t('notice.zfs'));
   const n = s.unreadable;
-  if (n) lines.push(`${fmtCount(n)} folder${n === 1 ? '' : 's'} could not be read and ${n === 1 ? 'is' : 'are'} not counted.`);
+  if (n) lines.push(t('notice.unreadable', { n }));
   const age = Date.now() / 1000 - s.finished;
-  if (s.from_disk && age > 3600) lines.push(`This is the saved scan from ${ago(s.finished)}. Refresh to see the current state.`);
-  else if (age > 86400) lines.push(`This scan is from ${ago(s.finished)}. Refresh to see the current state.`);
+  if (s.from_disk && age > 3600) lines.push(t('notice.saved', { ago: ago(s.finished) }));
+  else if (age > 86400) lines.push(t('notice.old', { ago: ago(s.finished) }));
   if (s.save_error) lines.push(s.save_error);
   $('notice').hidden = !lines.length;
   $('notice').textContent = lines.join('  ');
@@ -342,19 +340,24 @@ function updateStatusBar() {
   if (!s) return;
   updateNotice();
   $('status-scan').textContent =
-    `${fmtCount(s.files)} files · ${fmtSize(S.physical ? s.physical : s.logical)} · scanned ${ago(s.finished)} ` +
-    `in ${(s.duration_ms / 1000).toFixed(1)} s · index ${fmtSize(s.memory)}` +
-    (s.saved_to ? ' · saved' : '');
-  $('status-scan').title = s.saved_to ? `Saved in ${s.saved_to}, so it is still here after a restart.` : '';
+    t('status.scan', { files: t('files', { n: s.files }), size: fmtSize(S.links ? (S.physical ? s.full_physical : s.full_logical) : (S.physical ? s.physical : s.logical)),
+                       ago: ago(s.finished), secs: fmtNum(s.duration_ms / 1000, 1), mem: fmtSize(s.memory) }) +
+    (s.saved_to ? t('status.saved') : '');
+  $('status-scan').title = s.saved_to ? t('status.savedTip', { path: s.saved_to }) : '';
   let text = '';
   if (S.sel) {
     const n = S.sel.node;
     text = `${S.sel.path}  —  ${fmtSize(nodeSize(n))}`;
-    text += n.dir ? `, ${fmtCount(n.files)} file${n.files === 1 ? '' : 's'}` : `, ${kindName(n.kind)}`;
-    if (n.source && s.sources.length > 1) text += `, on ${n.source}`;
+    text += ', ' + (n.dir ? t('files', { n: n.files }) : kindName(n.kind));
+    if (n.source && s.sources.length > 1) text += t('status.on', { source: n.source });
+    if (n.nlink > 1) {
+      text += t('status.link', { n: fmtCount(n.nlink) });
+      if (n.flags & 16) text += t('status.linkOther');
+    }
   }
   $('status-sel').textContent = text;
-  $('status-sel').title = text;
+  const others = S.sel && S.sel.others && S.sel.others.length ? '\n' + t('status.linkPaths') + '\n' + S.sel.others.join('\n') : '';
+  $('status-sel').title = text + others;
 }
 
 function updateButtons() {
@@ -363,10 +366,10 @@ function updateButtons() {
   $('tb-zoom-in').disabled = !zoomTarget();
   $('tb-parent').disabled = !sel || sel.id === 0;
   $('tb-copy').disabled = !sel;
-  $('tb-browse').disabled = !sel;
   $('tb-delete').hidden = !(S.status && S.status.can_delete);
   $('tb-delete').disabled = !sel || sel.id === 0;
-  $('opt-free').disabled = $('opt-other').disabled = !S.scan || !S.scan.fs_total;
+  // The disk counts a file once, so free and other space only fit the view that does too.
+  $('opt-free').disabled = $('opt-other').disabled = !S.scan || !S.scan.fs_total || S.links;
 }
 
 /// The folder Zoom In goes to: the selection if it is a folder, otherwise its parent.
@@ -411,7 +414,7 @@ async function loadMap() {
   const token = ++S.mapToken;
   try {
     const buf = await api('treemap', {
-      root: S.zoom, w, h, physical: S.physical ? 1 : 0, free: S.free ? 1 : 0, other: S.other ? 1 : 0,
+      root: S.zoom, w, h, physical: S.physical ? 1 : 0, links: S.links ? 1 : 0, free: S.free ? 1 : 0, other: S.other ? 1 : 0,
     });
     if (token !== S.mapToken) return;
     map.setData(buf);
@@ -433,6 +436,9 @@ async function select(id, from) {
   if (id >= OTHER_NODE) return;
   const info = await api('node', { id });
   S.sel = info;
+  if (info.node.nlink > 1) {
+    api('links', { node: id }).then(r => { if (S.sel === info) { info.others = r.paths; updateStatusBar(); } }).catch(() => {});
+  }
   S.chain = info.ancestors.map(a => a.id);
   if (!S.chain.includes(S.zoom)) await zoomTo(0);
   if (from !== 'outline') await outline.reveal(info.ancestors);
@@ -464,13 +470,12 @@ async function showMenu(x, y, id, from) {
     b.addEventListener('click', () => { hideMenu(); button.click(); });
     menu.appendChild(b);
   };
-  add('Zoom In', $('tb-zoom-in'));
-  add('Select Parent', $('tb-parent'));
-  add('Copy Path', $('tb-copy'));
-  add('Show in File Manager', $('tb-browse'));
+  add(t('menu.zoomIn'), $('tb-zoom-in'));
+  add(t('menu.parent'), $('tb-parent'));
+  add(t('menu.copy'), $('tb-copy'));
   if (!$('tb-delete').hidden) {
     menu.appendChild(document.createElement('hr'));
-    add('Delete…', $('tb-delete'), 'danger');
+    add(t('menu.delete'), $('tb-delete'), 'danger');
   }
   menu.hidden = false;
   const r = menu.getBoundingClientRect();
@@ -515,24 +520,29 @@ async function askDelete() {
   go.disabled = true;
 
   if (!check.allowed) {
-    $('del-title').textContent = 'This cannot be deleted';
+    $('del-title').textContent = t('del.cannot');
     $('del-size').textContent = check.reason;
+    $('del-frees').hidden = true;
     $('del-warn').hidden = true;
     $('del-typed').hidden = true;
     go.hidden = true;
-    $('del-cancel').textContent = 'Close';
+    $('del-cancel').textContent = t('del.close');
   } else {
-    $('del-title').textContent = 'Delete permanently?';
+    $('del-title').textContent = t('del.title');
     $('del-size').textContent = check.dir
-      ? `${fmtSize(check.bytes)} in ${fmtCount(check.files)} file${check.files === 1 ? '' : 's'}`
-        + (check.paths.length > 1 ? `, on ${check.paths.length} disks` : '')
+      ? t('del.summary', { size: fmtSize(check.bytes), files: t('files', { n: check.files }) })
+        + (check.paths.length > 1 ? t('del.disks', { n: check.paths.length }) : '')
       : fmtSize(check.bytes);
+    // What really comes back: files that keep a hard link elsewhere stay on the disk.
+    const frees = $('del-frees');
+    frees.hidden = false;
+    frees.textContent = t(check.frees_less ? 'del.freesLess' : 'del.frees', { size: fmtSize(check.frees) });
     $('del-warn').hidden = false;
-    $('del-warn').textContent = NO_TRASH + (S.scan && S.scan.zfs ? ' This is on ZFS, which InventoryX has not been tested on.' : '');
+    $('del-warn').textContent = t('del.warn') + (S.scan && S.scan.zfs ? t('del.warnZfs') : '');
     $('del-typed').hidden = !check.typed;
     $('del-typed-reason').textContent = check.typed_reason || '';
     go.hidden = false;
-    $('del-cancel').textContent = 'Cancel';
+    $('del-cancel').textContent = t('del.cancel');
     // Without typing, the button only becomes live after a pause, so a stray
     // double-click on the toolbar cannot carry through.
     if (!check.typed) delArm = setTimeout(() => { go.disabled = false; }, 1500);
@@ -546,7 +556,7 @@ async function askDelete() {
       $('del-error').textContent = message;
       $('del-error').hidden = false;
       $('del-cancel').disabled = false;
-      $('del-cancel').textContent = 'Close';
+      $('del-cancel').textContent = t('del.close');
       go.hidden = true;
     };
     try {
@@ -560,7 +570,7 @@ async function askDelete() {
           if (d.error) return fail(d.error);
           break;
         }
-        $('del-size').textContent = `Deleting… ${fmtCount(d.done)} of ${fmtCount(d.total)} files`;
+        $('del-size').textContent = t('del.progress', { done: fmtCount(d.done), total: fmtCount(d.total) });
         await new Promise(r => setTimeout(r, 500));
       }
       dlg.close();
@@ -594,7 +604,7 @@ async function afterDelete() {
 
 async function loadStats() {
   if (!S.scan) return;
-  const st = await api('stats', { root: S.zoom, physical: S.physical ? 1 : 0 });
+  const st = await api('stats', { root: S.zoom, physical: S.physical ? 1 : 0, links: S.links ? 1 : 0 });
   const row = (cls) => { const r = document.createElement('div'); r.className = 'row ' + (cls || ''); return r; };
   const span = (parent, cls, text) => {
     const s = document.createElement('span');
@@ -608,13 +618,13 @@ async function loadStats() {
   kinds.textContent = '';
   const head = row('head');
   span(head, 'swatch').style.visibility = 'hidden';
-  span(head, 'name', 'Kind'); span(head, 'size', 'Size'); span(head, 'count', 'Files');
+  span(head, 'name', t('kinds.kind')); span(head, 'size', t('kinds.size')); span(head, 'count', t('kinds.files'));
   kinds.appendChild(head);
   const sorted = st.kinds.slice().sort((a, b) => (S.physical ? b.physical - a.physical : b.logical - a.logical));
   for (const k of sorted) {
     const r = row(S.highlight === k.kind ? 'selected' : '');
     span(r, 'swatch').style.background = kindColor(k.kind);
-    span(r, 'name', k.name).title = k.name;
+    span(r, 'name', tKind(k.name)).title = tKind(k.name);
     span(r, 'size', fmtSize(S.physical ? k.physical : k.logical));
     span(r, 'count dim', fmtCount(k.count));
     r.addEventListener('click', () => {
@@ -662,14 +672,14 @@ function runSearch() {
   const box = $('search-results');
   if (!q) { box.hidden = true; return; }
   const token = ++searchToken;
-  api('search', { q, physical: S.physical ? 1 : 0 }).then(res => {
+  api('search', { q, physical: S.physical ? 1 : 0, links: S.links ? 1 : 0 }).then(res => {
     if (token !== searchToken) return;
     box.textContent = '';
     const count = document.createElement('div');
     count.className = 'search-count';
-    count.textContent = res.total === 0 ? 'No matches'
-      : res.total > res.hits.length ? `${fmtCount(res.total)} matches, largest ${res.hits.length} shown`
-      : `${fmtCount(res.total)} match${res.total === 1 ? '' : 'es'}`;
+    count.textContent = res.total === 0 ? t('search.none')
+      : res.total > res.hits.length ? t('search.top', { n: fmtCount(res.total), shown: fmtCount(res.hits.length) })
+      : t('search.some', { n: res.total });
     box.appendChild(count);
     for (const n of res.hits) {
       const r = fileRow(n);
@@ -687,7 +697,7 @@ function runSearch() {
 
 function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
-  // Plain http (the usual Unraid setup) has no clipboard API.
+  // Plain http has no clipboard API.
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.style.position = 'fixed';
@@ -704,19 +714,33 @@ function flash(button, text) {
   setTimeout(() => { button.textContent = old; }, 1200);
 }
 
+function switchLang() {
+  setLang(lang === 'en' ? 'de' : 'en');
+  hideMenu();
+  if (!$('start').hidden) loadTargets();
+  if (S.scan) { updateStatusBar(); loadStats(); outline.refresh(); }
+}
+
+// Texts of the map's tooltips, by item; cleared when the size view changes.
+const names = new Map();
+
 function init() {
+  applyStaticTexts();
+  for (const b of document.querySelectorAll('.lang-btn')) b.addEventListener('click', switchLang);
   $('opt-physical').checked = S.physical;
   $('opt-free').checked = S.free;
   $('opt-other').checked = S.other;
+  $('opt-links').checked = S.links;
   const option = (id, key) => $(id).addEventListener('change', e => {
     S[key] = e.target.checked;
     prefs.set(key, S[key]);
     loadMap();
-    if (key === 'physical') { loadStats(); outline.refresh(); updateStatusBar(); }
+    if (key === 'physical' || key === 'links') { names.clear(); loadStats(); outline.refresh(); updateStatusBar(); updateButtons(); }
   });
   option('opt-physical', 'physical');
   option('opt-free', 'free');
   option('opt-other', 'other');
+  option('opt-links', 'links');
 
   $('tb-volumes').addEventListener('click', () => { S.showStart = true; show('start'); loadTargets(); });
   $('back-to-scan').addEventListener('click', () => { S.showStart = false; show('doc'); requestAnimationFrame(loadMap); });
@@ -735,12 +759,7 @@ function init() {
   });
   $('tb-refresh').addEventListener('click', () => { if (S.scan) startScan(S.scan.target, S.scan.label); });
   $('tb-copy').addEventListener('click', () => {
-    if (S.sel) copyText(S.sel.path).then(() => flash($('tb-copy'), 'Copied'));
-  });
-  $('tb-browse').addEventListener('click', () => {
-    if (!S.sel) return;
-    const dir = S.sel.node.dir ? S.sel.path : S.sel.path.replace(/\/[^/]*$/, '') || '/';
-    window.open('/Main/Browse?dir=' + encodeURIComponent(dir), '_blank', 'noopener');
+    if (S.sel) copyText(S.sel.path).then(() => flash($('tb-copy'), t('tb.copied')));
   });
   $('tb-delete').addEventListener('click', askDelete);
   $('del-cancel').addEventListener('click', closeDeleteDialog);
@@ -751,7 +770,7 @@ function init() {
   $('path-form').addEventListener('submit', e => {
     e.preventDefault();
     const p = $('path-input').value.trim();
-    if (!p.startsWith('/')) return startError('Enter a full path that starts with /.');
+    if (!p.startsWith('/')) return startError(t('start.pathErr'));
     startScan('path:' + p, p);
   });
 
@@ -780,7 +799,6 @@ function init() {
     return map.hit(Math.floor((e.clientX - r.left) * map.width / r.width),
                    Math.floor((e.clientY - r.top) * map.height / r.height));
   };
-  const names = new Map();
   let tipTimer = null;
   overlay.addEventListener('mousemove', e => {
     const cell = cellAt(e);
@@ -794,9 +812,9 @@ function init() {
     if (cell < 0) { tip.hidden = true; return; }
     const id = map.node[cell];
     const showTip = text => { if (S.hoverCell === cell) { tip.textContent = text; tip.hidden = false; } };
-    if (id === FREE_NODE) return showTip(`Free space — ${fmtSize(S.scan.fs_free)}`);
-    if (id === OTHER_NODE) return showTip(`Other space — ${fmtSize(S.scan.other)}`);
-    const key = S.scan.id + ':' + id;
+    if (id === FREE_NODE) return showTip(t('map.free', { size: fmtSize(S.scan.fs_free) }));
+    if (id === OTHER_NODE) return showTip(t('map.other', { size: fmtSize(S.scan.other) }));
+    const key = `${S.scan.id}:${id}:${S.physical}${S.links}`;
     if (names.has(key)) return showTip(names.get(key));
     tipTimer = setTimeout(async () => {
       try {
