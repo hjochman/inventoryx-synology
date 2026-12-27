@@ -45,7 +45,7 @@ const NAMES: &[(&str, &str)] = &[
     ("bak", "Backup File"), ("tmp", "Temporary File"), ("part", "Partial Download"),
     ("torrent", "Torrent File"), ("par2", "Parity Archive"), ("exe", "Windows Executable"),
     ("dll", "Windows Library"), ("so", "Shared Library"), ("jar", "Java Archive"), ("apk", "Android Package"),
-    ("deb", "Debian Package"), ("rpm", "RPM Package"), ("txz", "Slackware Package"), ("plg", "Unraid Plugin"),
+    ("deb", "Debian Package"), ("rpm", "RPM Package"), ("txz", "Slackware Package"),
     ("ttf", "TrueType Font"), ("otf", "OpenType Font"), ("woff", "Web Font"), ("woff2", "Web Font"),
     ("bif", "Video Thumbnails Index"), ("pack", "Git Pack"), ("idx", "Index File"), ("bin", "Binary Data"),
     ("dat", "Data File"), ("cfg", "Configuration File"), ("conf", "Configuration File"), ("ini", "Configuration File"),

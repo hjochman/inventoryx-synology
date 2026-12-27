@@ -55,5 +55,5 @@ VOLUME /data
 EXPOSE 7878
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/inventoryx"]
-# Ohne Zugangsdaten nur Loopback; die Compose-Datei setzt `--listen 0.0.0.0:7878` und die Anmeldung.
+# Nur Loopback; die Compose-Datei setzt `--listen 0.0.0.0:7878` (Anmeldung per DSM ist die Vorgabe).
 CMD ["serve", "--listen", "127.0.0.1:7878", "--index-dir", "/data"]

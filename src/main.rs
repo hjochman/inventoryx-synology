@@ -1,4 +1,4 @@
-// InventoryX — disk usage treemap for Unraid.
+// InventoryX — disk usage treemap for Synology.
 // A port of Disk Inventory X (Tjark Derlien) to Linux.
 //
 // This program is free software; you can redistribute it and/or modify it under the
@@ -7,6 +7,7 @@
 
 mod api;
 mod auth;
+mod dsm;
 mod envfile;
 mod health;
 mod guard;
@@ -25,9 +26,9 @@ mod stats;
 use std::sync::Arc;
 
 fn usage() -> ! {
-    eprintln!("usage: inventoryx serve [--socket PATH | --listen ADDR:PORT] [--index-dir auto|off|PATH]\n       inventoryx scan PATH\n\
-               login (needed for any --listen address except loopback): IX_USER and IX_PASSWORD or IX_PASSWORD_FILE,\n\
-               or none at all (the default: login off, only while nothing can be deleted; IX_AUTH=on|off overrides);\n\
+    eprintln!("usage: inventoryx serve [--listen ADDR:PORT] [--index-dir off|PATH]\n       inventoryx scan PATH\n\
+               login page (IX_AUTH=dsm is the default: the accounts of the NAS, group IX_DSM_GROUP, checked at IX_DSM_URL;\n\
+               IX_AUTH=local: IX_USER and IX_PASSWORD or IX_PASSWORD_FILE; IX_AUTH=off: no login, only while nothing can be deleted);\n\
                IX_ALLOWED_HOSTS: comma separated names the server may be reached by");
     std::process::exit(2);
 }
@@ -47,21 +48,41 @@ fn parse_delete_roots(value: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(roots)
 }
 
+/// `IX_KEEP_SCANS`: how many unpinned saved scans are kept per drive; 0 keeps every scan.
+fn parse_keep_scans(value: &str) -> Result<usize, String> {
+    value.trim().parse::<usize>().map_err(|_| format!(
+        "IX_KEEP_SCANS: \"{value}\" must be a whole number of scans to keep per drive (0 keeps all of them)"))
+}
+
+/// `IX_SESSION_HOURS`: the longest a login lasts, whole hours from 1 to 720.
+fn parse_session_hours(value: &str) -> Result<u64, String> {
+    value.trim().parse::<u64>().ok().filter(|h| (1..=720).contains(h)).ok_or_else(|| format!(
+        "IX_SESSION_HOURS: \"{value}\" must be a whole number of hours from 1 to 720"))
+}
+
 /// Login and allowed host names from the environment. `delete_roots`: deleting is set up.
-fn read_access(delete_roots: bool) -> Result<http::Access, String> {
+/// `data_dir`: where the fingerprint of DSM's certificate is kept.
+fn read_access(delete_roots: bool, data_dir: Option<std::path::PathBuf>) -> Result<http::Access, String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let from_file = match var("IX_PASSWORD_FILE") {
         Some(p) => Some(std::fs::read_to_string(&p).map_err(|e| format!("IX_PASSWORD_FILE {p}: {e}"))?
                         .trim_end_matches(['\r', '\n']).to_string()),
         None => None,
     };
-    // Deleting always needs the login; IX_DELETE_ROOTS (the folders that may be deleted from)
-    // therefore rules out IX_AUTH=off.
-    let (auth, auth_off) = auth::Auth::setup(var("IX_AUTH").as_deref(), var("IX_USER"),
-                                             var("IX_PASSWORD").or(from_file), delete_roots)?;
     let hosts = var("IX_ALLOWED_HOSTS").map(|v| {
         v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(String::from).collect()
     });
+    let hours = var("IX_SESSION_HOURS").map_or(Ok(12), |v| parse_session_hours(&v))?;
+    // The NAS from inside the container: the host's address as Docker names it (compose adds it).
+    let dsm = || {
+        let url = var("IX_DSM_URL").unwrap_or_else(|| "https://host.docker.internal:5001".into());
+        let group = var("IX_DSM_GROUP").unwrap_or_else(|| "administrators".into());
+        dsm::Dsm::new(&url, &group, data_dir.map(|d| d.join("dsm-cert.sha256")), var("IX_DSM_CERT_SHA256").as_deref())
+    };
+    // Deleting always needs the login; IX_DELETE_ROOTS (the folders that may be deleted from)
+    // therefore rules out IX_AUTH=off.
+    let (auth, auth_off) = auth::Auth::setup(var("IX_AUTH").as_deref(), var("IX_USER"), var("IX_PASSWORD").or(from_file),
+                                             delete_roots, std::time::Duration::from_secs(hours * 3600), dsm)?;
     Ok(http::Access { auth: auth.map(Arc::new), hosts, auth_off })
 }
 
@@ -79,16 +100,14 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("health") => std::process::exit(health::run(7878)),
         Some("serve") => {
-            let mut listen = http::Listen::Tcp("127.0.0.1:7878".into());
+            let mut listen = String::from("127.0.0.1:7878");
             let mut store = api::Store::Off;
             let mut rest = args[1..].chunks(2);
             for pair in &mut rest {
                 match (pair[0].as_str(), pair.get(1)) {
-                    ("--socket", Some(p)) => listen = http::Listen::Unix(p.clone()),
-                    ("--listen", Some(a)) => listen = http::Listen::Tcp(a.clone()),
+                    ("--listen", Some(a)) => listen = a.clone(),
                     ("--index-dir", Some(d)) => store = match d.as_str() {
                         "off" | "" => api::Store::Off,
-                        "auto" => api::Store::Auto,
                         path if path.starts_with('/') => api::Store::Dir(path.into()),
                         _ => usage(),
                     },
@@ -96,11 +115,6 @@ fn main() {
                 }
             }
             let mut platform = platform::Platform::detect();
-            // On Unraid the program is reached only through the web UI's login.
-            if platform.is_unraid() && !matches!(listen, http::Listen::Unix(_)) {
-                eprintln!("inventoryx: on Unraid use --socket; a network port would bypass the login");
-                std::process::exit(2);
-            }
             let roots = std::env::var("IX_DELETE_ROOTS").map_or(Ok(Vec::new()), |v| parse_delete_roots(&v)).unwrap_or_else(|e| fail(e));
             if !roots.is_empty() {
                 match platform.synology.as_mut() {
@@ -108,7 +122,15 @@ fn main() {
                     None => fail("IX_DELETE_ROOTS needs IX_HOST_ROOT: deleting is only available on the Synology".into()),
                 }
             }
-            let access = read_access(!roots.is_empty()).unwrap_or_else(|e| fail(e));
+            let data_dir = match &store {
+                api::Store::Off => None,
+                api::Store::Dir(d) => Some(d.clone()),
+            };
+            let access = read_access(!roots.is_empty(), data_dir).unwrap_or_else(|e| fail(e));
+            let keep_scans = match std::env::var("IX_KEEP_SCANS").ok().filter(|v| !v.trim().is_empty()) {
+                Some(v) => parse_keep_scans(&v).unwrap_or_else(|e| fail(e)),
+                None => api::DEFAULT_KEEP_SCANS,
+            };
             log::info(&format!("version {} starting", env!("CARGO_PKG_VERSION")));
             match &env_file {
                 Some((path, names)) => log::info(&format!("settings read from {path}: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") })),
@@ -118,19 +140,26 @@ fn main() {
                 },
             }
             if access.auth_off {
-                log::info("WARNING: login is OFF (IX_AUTH=off, or no IX_USER set): anyone who can reach this port can see \
+                log::info("WARNING: login is OFF (IX_AUTH=off): anyone who can reach this port can see \
                            the drives. Fine while they are mounted read-only; deleting needs the login.");
             }
+            if let Some(a) = access.auth.as_ref().filter(|a| a.dsm().is_some()) {
+                log::info("login: the browser sends the password to this server, which sends it to DSM over HTTPS; \
+                           reach this page over HTTPS too (DSM reverse proxy)");
+                // Asks DSM once in the background, so the log shows whether address and certificate are right.
+                let a = a.clone();
+                let _ = std::thread::Builder::new().name("dsm-probe".into()).spawn(move || { if let Some(d) = a.dsm() { d.probe(); } });
+            }
             log::info(&format!("login: {}; allowed host names: {}",
-                access.auth.as_ref().map_or("off".to_string(), |a| format!("on, user \"{}\"", a.user())),
+                access.auth.as_ref().map_or("off".to_string(), |a| format!("on, {}", a.describe())),
                 access.hosts.as_ref().map_or("any".to_string(), |h| h.join(", "))));
-            log::info(&match &listen {
-                http::Listen::Tcp(a) => format!("listening on {a}"),
-                http::Listen::Unix(p) => format!("listening on socket {p}"),
-            });
+            log::info(&format!("listening on {listen}"));
             let app = api::App::new(platform, store, access.auth.clone());
+            app.set_keep_scans(keep_scans);
+            app.housekeeping();
             app.load_saved();
             app.log_startup();
+            app.spawn_housekeeping();
             let handler = Arc::new(move |req| app.handle(req));
             if let Err(e) = http::serve(listen, handler, access) {
                 eprintln!("inventoryx: {e}");
@@ -171,5 +200,23 @@ mod tests {
             assert!(roots(bad).is_err(), "{bad}");
         }
         assert!(roots("/host/a,/").unwrap_err().contains("IX_DELETE_ROOTS"));
+    }
+
+    #[test]
+    fn keep_scans_is_a_whole_number() {
+        assert_eq!(parse_keep_scans("30"), Ok(30));
+        assert_eq!(parse_keep_scans(" 0 "), Ok(0));
+        for bad in ["-1", "ten", "1.5", "3 scans"] {
+            assert!(parse_keep_scans(bad).unwrap_err().contains("IX_KEEP_SCANS"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn session_hours_are_a_whole_number_of_hours() {
+        assert_eq!(parse_session_hours("12"), Ok(12));
+        assert_eq!(parse_session_hours(" 720 "), Ok(720));
+        for bad in ["0", "721", "-1", "half", "1.5", ""] {
+            assert!(parse_session_hours(bad).unwrap_err().contains("IX_SESSION_HOURS"), "{bad}");
+        }
     }
 }

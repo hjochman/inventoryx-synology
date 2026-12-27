@@ -20,6 +20,7 @@ const S = {
   sel: null,           // { node, path, real_path, ancestors }
   chain: [],           // ids from the scan root to the selection
   hoverCell: -1,
+  hoverInfo: null,
   highlight: null,     // kind id
   showStart: false,
   physical: prefs.get('physical', true),
@@ -37,11 +38,16 @@ async function api(path, params, body) {
     body: JSON.stringify(body),
   };
   const res = await fetch('api/' + path + qs, init);
-  if (res.status === 401 || res.redirected) throw new Error(t('err.session'));
+  if (res.redirected) throw sessionLost();
   if (path === 'treemap' && res.ok) return res.arrayBuffer();
   let data = null;
   try { data = await res.json(); } catch { /* not JSON */ }
-  if (!res.ok) throw new Error((data && (data.error || data.reason)) || t('err.http', { status: res.status }));
+  if (res.status === 401 && data && data.code === 'session_expired') throw sessionLost();
+  if (!res.ok) {
+    const err = new Error((data && (data.error || data.reason)) || t('err.http', { status: res.status }));
+    err.code = data && data.code;
+    throw err;
+  }
   // A refused request can come back as an empty page; never mistake that for success.
   if (data == null) throw new Error(t('err.refused'));
   return data;
@@ -69,7 +75,92 @@ function ago(unixSeconds) {
 }
 
 function show(view) {
-  for (const v of ['start', 'scanning', 'doc']) $(v).hidden = v !== view;
+  for (const v of ['login', 'start', 'scanning', 'doc']) $(v).hidden = v !== view;
+}
+
+// ---------- login ----------
+
+const LOGIN = { mode: 'off', user: null, host: '', group: '' };
+
+/// The server no longer knows this browser: back to the login page, and stop asking for the status.
+function sessionLost() {
+  clearTimeout(pollTimer);
+  LOGIN.user = null;
+  showLogin('session_expired');
+  return Object.assign(new Error(t('err.session')), { session: true });
+}
+
+/// Shows the error of a login code in the chosen language; a text the page has no translation for is shown as it is.
+function loginError(code, fallback) {
+  LOGIN.errCode = code;
+  LOGIN.errText = fallback;
+  const key = 'login.err.' + code;
+  const text = !code ? '' : I18N.en[key] !== undefined ? t(key) : (fallback || t('login.err.network'));
+  $('login-error').textContent = text;
+  $('login-error').hidden = !text;
+}
+
+/// The texts of the login page that depend on the language.
+function renderLogin() {
+  $('login-info').textContent = LOGIN.mode === 'dsm' ? t('login.infoDsm', { host: LOGIN.host, group: LOGIN.group })
+    : LOGIN.mode === 'local' ? t('login.infoLocal') : '';
+  loginError(LOGIN.errCode, LOGIN.errText);
+}
+
+function showLogin(code) {
+  S.status = null;
+  S.scan = null;
+  S.showStart = false;
+  lastState = null;
+  hideMenu();
+  updateUserBox();
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  $('login-http').hidden = location.protocol !== 'http:' || local;
+  loginError(code);
+  renderLogin();
+  show('login');
+  $('login-password').value = '';
+  $('login-otp').value = '';
+  (($('login-user').value ? $('login-password') : $('login-user'))).focus();
+}
+
+function updateUserBox() {
+  for (const box of document.querySelectorAll('.user-box')) {
+    box.hidden = !LOGIN.user;
+    box.querySelector('.user-name').textContent = LOGIN.user || '';
+  }
+}
+
+async function submitLogin(e) {
+  e.preventDefault();
+  loginError('');
+  $('login-go').disabled = true;
+  try {
+    const r = await api('login', null, {
+      user: $('login-user').value.trim(), password: $('login-password').value, otp: $('login-otp').value.trim(),
+    });
+    LOGIN.user = r.user;
+    $('login-password').value = '';
+    $('login-otp').value = '';
+    $('login-otp-row').hidden = true;
+    updateUserBox();
+    await poll(true);
+  } catch (err) {
+    loginError(err.code || 'network', err.message);
+    const code = err.code;
+    if (code === 'otp_required' || code === 'otp_wrong') {
+      $('login-otp-row').hidden = false;
+      $('login-otp').value = '';
+      $('login-otp').focus();
+    }
+  } finally {
+    $('login-go').disabled = false;
+  }
+}
+
+async function logout() {
+  try { await api('logout', null, {}); } catch { /* the session is gone either way */ }
+  location.reload();
 }
 
 // ---------- start screen ----------
@@ -124,11 +215,19 @@ async function loadTargets() {
         detail.textContent = tDetail(d.detail);
       }
       wrap.appendChild(card);
-      if (!gone) card.addEventListener('click', () => startScan(d.id, d.label));
+      // A scan that is only a short while old is opened as it is; the small button scans again.
+      // A scan made with another "system folders" setting than the one ticked now is not reused.
+      const fresh = !gone && d.saved && Date.now() / 1000 - d.saved.finished < FRESH_SCAN_SECS &&
+        d.saved.system === $('show-system').checked;
+      if (!gone) card.addEventListener('click', () => fresh ? openSaved(d.id) : startScan(d.id, d.label));
       if (d.saved || gone) {
         const extra = document.createElement('div');
         extra.className = 'card-extra';
-        if (d.saved) extra.appendChild(smallButton(t('card.open', { ago: ago(d.saved.finished) }), () => openSaved(d.id)));
+        if (fresh) extra.appendChild(smallButton(t('card.rescan'), () => startScan(d.id, d.label)));
+        else if (d.saved) {
+          const key = d.saved_count > 1 ? 'card.openMany' : 'card.open';
+          extra.appendChild(smallButton(t(key, { ago: ago(d.saved.finished), n: d.saved_count }), () => openSaved(d.id)));
+        }
         if (gone) extra.appendChild(smallButton(t('card.forget'), () => forgetDrive(d.id, d.label)));
         wrap.appendChild(extra);
       }
@@ -137,7 +236,84 @@ async function loadTargets() {
   } catch (e) {
     startError(e.message);
   }
+  await loadScans();
 }
+
+/// The "Saved scans" list below the cards.
+async function loadScans() {
+  const box = $('scans-box');
+  try {
+    const { keep, total_bytes, scans } = await api('scans');
+    box.hidden = !scans.length;
+    if (!scans.length) return;
+    $('scans-count').textContent = t('scans.count', { n: scans.length, size: fmtSize(total_bytes) });
+    $('scans-note').textContent = keep > 0 ? t('scans.keep', { keep }) : t('scans.keepAll');
+    const list = $('scans-list');
+    list.textContent = '';
+    for (const s of scans) {
+      const row = document.createElement('div');
+      row.className = 'scan-row' + (s.pinned ? ' pinned' : '') + (s.current ? ' current' : '');
+      const name = document.createElement('span');
+      name.className = 'scan-name';
+      name.textContent = s.label;
+      if (s.current) {
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = t('scans.current');
+        name.appendChild(badge);
+      }
+      const when = document.createElement('span');
+      when.className = 'dim';
+      when.textContent = ago(s.finished);
+      const nums = document.createElement('span');
+      nums.className = 'dim';
+      nums.textContent = `${t('files', { n: s.files })} · ${fmtSize(s.physical)}`;
+      const disk = document.createElement('span');
+      disk.className = 'dim';
+      disk.textContent = t('scans.file', { size: fmtSize(s.bytes) });
+      disk.title = t('scans.file.tip');
+      const keepBtn = smallButton('📌', () => pinScan(s.target, s.finished_ms, !s.pinned));
+      keepBtn.classList.toggle('on', s.pinned);
+      keepBtn.title = t(s.pinned ? 'scans.unpin' : 'scans.pin');
+      const buttons = document.createElement('span');
+      buttons.className = 'scan-buttons';
+      buttons.append(
+        keepBtn,
+        smallButton(t('scans.open'), () => openSaved(s.target, s.finished_ms)),
+        smallButton(t('scans.remove'), () => removeScan(s)));
+      row.append(name, when, nums, disk, buttons);
+      list.appendChild(row);
+    }
+  } catch (e) {
+    startError(e.message);
+  }
+}
+
+async function pinScan(target, finishedMs, pinned) {
+  startError('');
+  try {
+    await api('pin', null, { target, finished_ms: finishedMs, pinned });
+    await loadScans();
+    await poll(true);
+  } catch (e) {
+    startError(e.message);
+  }
+}
+
+async function removeScan(s) {
+  if (!confirm(t(s.pinned ? 'scans.removePinnedAsk' : 'scans.removeAsk', { label: s.label, ago: ago(s.finished) }))) return;
+  startError('');
+  try {
+    await api('scan-remove', null, { target: s.target, finished_ms: s.finished_ms });
+    await loadTargets();
+    if (s.current) await poll(true);
+  } catch (e) {
+    startError(e.message);
+  }
+}
+
+/// A saved scan younger than this is opened when its drive is clicked, instead of scanning again.
+const FRESH_SCAN_SECS = 3600;
 
 function smallButton(text, onClick) {
   const b = document.createElement('button');
@@ -147,10 +323,12 @@ function smallButton(text, onClick) {
   return b;
 }
 
-async function openSaved(target) {
+async function openSaved(target, finishedMs) {
   startError('');
   try {
-    await api('open', null, { target });
+    // Already on screen: no need to read it from disk again.
+    const onScreen = S.scan && S.scan.target === target && (finishedMs == null || S.scan.id === String(finishedMs));
+    if (!onScreen) await api('open', null, finishedMs == null ? { target } : { target, finished_ms: finishedMs });
     S.showStart = false;
     S.scan = null;
     await poll(true);
@@ -176,7 +354,8 @@ function startError(message) {
 }
 
 async function startScan(target, label) {
-  if (S.scan && S.scan.target !== target &&
+  // Other targets keep their own saved scans; only an unsaved scan on screen would be lost.
+  if (S.scan && S.scan.target !== target && !S.scan.saved_to &&
       !confirm(t('scan.replace', { label: label || target, current: S.scan.label }))) return;
   startError('');
   try {
@@ -206,6 +385,8 @@ async function poll(now) {
     updateButtons();
     if (st.state === 'scanning') delay = 400;
   } catch (e) {
+    // The login page is on screen; polling resumes after the next login.
+    if (e.session) return;
     // Nothing else is on screen yet when the very first request fails.
     if (!S.status) show('start');
     startError(e.message);
@@ -347,20 +528,25 @@ function updateStatusBar() {
                        ago: ago(s.finished), secs: fmtNum(s.duration_ms / 1000, 1), mem: fmtSize(s.memory) }) +
     (s.saved_to ? t('status.saved') : '');
   $('status-scan').title = s.saved_to ? t('status.savedTip', { path: s.saved_to }) : '';
-  let text = '';
-  if (S.sel) {
-    const n = S.sel.node;
-    text = `${S.sel.path}  —  ${fmtSize(nodeSize(n))}`;
-    text += ', ' + (n.dir ? t('files', { n: n.files }) : kindName(n.kind));
-    if (n.source && s.sources.length > 1) text += t('status.on', { source: n.source });
-    if (n.nlink > 1) {
-      text += t('status.link', { n: fmtCount(n.nlink) });
-      if (n.flags & 16) text += t('status.linkOther');
-    }
-  }
+  // While the pointer rests on a map cell, that item is shown instead of the selection.
+  const shown = S.hoverInfo || S.sel;
+  const text = shown ? infoText(shown, s) : '';
   $('status-sel').textContent = text;
-  const others = S.sel && S.sel.others && S.sel.others.length ? '\n' + t('status.linkPaths') + '\n' + S.sel.others.join('\n') : '';
+  const others = !S.hoverInfo && S.sel && S.sel.others && S.sel.others.length ? '\n' + t('status.linkPaths') + '\n' + S.sel.others.join('\n') : '';
   $('status-sel').title = text + others;
+}
+
+/// The status line of one item: full path, size, number of files or kind, link information.
+function infoText(info, s) {
+  const n = info.node;
+  let text = `${info.path}  —  ${fmtSize(nodeSize(n))}`;
+  text += ', ' + (n.dir ? t('files', { n: n.files }) : kindName(n.kind));
+  if (n.source && s.sources.length > 1) text += t('status.on', { source: n.source });
+  if (n.nlink > 1) {
+    text += t('status.link', { n: fmtCount(n.nlink) });
+    if (n.flags & 16) text += t('status.linkOther');
+  }
+  return text;
 }
 
 function updateButtons() {
@@ -369,11 +555,22 @@ function updateButtons() {
   $('tb-zoom-in').disabled = !zoomTarget();
   $('tb-parent').disabled = !sel || sel.id === 0;
   $('tb-copy').disabled = !sel;
+  const pin = $('tb-pin'), pinned = !!(S.scan && S.scan.pinned);
+  pin.disabled = !(S.scan && S.scan.saved_to);
+  pin.classList.toggle('on', pinned);
+  pin.textContent = t(pinned ? 'tb.pinned' : 'tb.pin');
+  pin.title = t(pinned ? 'tb.pinned.tip' : 'tb.pin.tip');
   $('tb-delete').hidden = !deleteActive();
   $('tb-delete').disabled = !sel || sel.id === 0;
+  // A shared folder has no free or other space of its own (the numbers would be those of its
+  // volume), so the switches are only there for a whole drive.
+  for (const id of ['opt-free', 'opt-other']) $(id).closest('label').hidden = !hasDriveSpace();
   // The disk counts a file once, so free and other space only fit the view that does too.
   $('opt-free').disabled = $('opt-other').disabled = !S.scan || !S.scan.fs_total || S.links;
 }
+
+/// Whether free and other space make sense for the scan on screen: not for a shared folder.
+const hasDriveSpace = () => !!S.scan && !S.scan.target.startsWith('share:');
 
 /// The folder Zoom In goes to: the selection if it is a folder, otherwise its parent.
 function zoomTarget() {
@@ -417,13 +614,14 @@ async function loadMap() {
   const token = ++S.mapToken;
   try {
     const buf = await api('treemap', {
-      root: S.zoom, w, h, physical: S.physical ? 1 : 0, links: S.links ? 1 : 0, free: S.free ? 1 : 0, other: S.other ? 1 : 0,
+      root: S.zoom, w, h, physical: S.physical ? 1 : 0, links: S.links ? 1 : 0, free: S.free && hasDriveSpace() ? 1 : 0, other: S.other && hasDriveSpace() ? 1 : 0,
     });
     if (token !== S.mapToken) return;
     map.setData(buf);
     map.paint(S.kinds.colors, S.highlight);
     $('map-empty').hidden = map.count > 0;
     S.hoverCell = -1;
+    S.hoverInfo = null;
     drawOverlay();
   } catch (e) {
     $('map-empty').hidden = false;
@@ -802,12 +1000,19 @@ function flash(button, text) {
 function switchLang() {
   setLang(lang === 'en' ? 'de' : 'en');
   hideMenu();
+  if (!$('login').hidden) renderLogin();
   if (!$('start').hidden) loadTargets();
-  if (S.scan) { updateStatusBar(); loadStats(); outline.refresh(); }
+  if (S.scan) { updateStatusBar(); loadStats(); outline.refresh(); updateButtons(); }
 }
 
-// Texts of the map's tooltips, by item; cleared when the size view changes.
+// Answers of /api/node for the map's tooltips and status line, by item; cleared when the size view changes.
 const names = new Map();
+
+function setHoverInfo(info) {
+  if (!info && !S.hoverInfo) return;
+  S.hoverInfo = info;
+  updateStatusBar();
+}
 
 function init() {
   applyStaticTexts();
@@ -820,7 +1025,7 @@ function init() {
     S[key] = e.target.checked;
     prefs.set(key, S[key]);
     loadMap();
-    if (key === 'physical' || key === 'links') { names.clear(); loadStats(); outline.refresh(); updateStatusBar(); updateButtons(); }
+    if (key === 'physical' || key === 'links') { names.clear(); S.hoverInfo = null; loadStats(); outline.refresh(); updateStatusBar(); updateButtons(); }
   });
   option('opt-physical', 'physical');
   option('opt-free', 'free');
@@ -843,6 +1048,11 @@ function init() {
     select(parent, 'toolbar');
   });
   $('tb-refresh').addEventListener('click', () => { if (S.scan) startScan(S.scan.target, S.scan.label); });
+  $('tb-pin').addEventListener('click', () => {
+    if (S.scan) pinScan(S.scan.target, Number(S.scan.id), !S.scan.pinned);
+  });
+  // The start page decides from this setting whether a saved scan can be reused.
+  $('show-system').addEventListener('change', loadTargets);
   $('tb-copy').addEventListener('click', () => {
     if (S.sel) copyText(S.sel.path).then(() => flash($('tb-copy'), t('tb.copied')));
   });
@@ -899,23 +1109,31 @@ function init() {
     S.hoverCell = cell;
     drawOverlay();
     clearTimeout(tipTimer);
+    setHoverInfo(null);
     if (cell < 0) { tip.hidden = true; return; }
     const id = map.node[cell];
-    const showTip = text => { if (S.hoverCell === cell) { tip.textContent = text; tip.hidden = false; } };
-    if (id === FREE_NODE) return showTip(t('map.free', { size: fmtSize(S.scan.fs_free) }));
-    if (id === OTHER_NODE) return showTip(t('map.other', { size: fmtSize(S.scan.other) }));
+    // The tooltip shows the name; the status line below shows the full path and the details.
+    const showTip = info => {
+      if (S.hoverCell !== cell) return;
+      tip.textContent = `${info.node.name} — ${fmtSize(nodeSize(info.node))}`;
+      tip.hidden = false;
+      setHoverInfo(info);
+    };
+    const showText = text => { if (S.hoverCell === cell) { tip.textContent = text; tip.hidden = false; } };
+    if (id === FREE_NODE) return showText(t('map.free', { size: fmtSize(S.scan.fs_free) }));
+    if (id === OTHER_NODE) return showText(t('map.other', { size: fmtSize(S.scan.other) }));
     const key = `${S.scan.id}:${id}:${S.physical}${S.links}`;
     if (names.has(key)) return showTip(names.get(key));
     tipTimer = setTimeout(async () => {
       try {
         const info = await api('node', { id });
         if (names.size > 5000) names.clear();
-        names.set(key, `${info.node.name} — ${fmtSize(nodeSize(info.node))}`);
-        showTip(names.get(key));
+        names.set(key, info);
+        showTip(info);
       } catch { /* hover only */ }
     }, 50);
   });
-  overlay.addEventListener('mouseleave', () => { S.hoverCell = -1; tip.hidden = true; drawOverlay(); });
+  overlay.addEventListener('mouseleave', () => { S.hoverCell = -1; tip.hidden = true; setHoverInfo(null); drawOverlay(); });
   overlay.addEventListener('click', e => { const c = cellAt(e); if (c >= 0) select(map.node[c], 'map'); });
   overlay.addEventListener('dblclick', () => { const t = zoomTarget(); if (t != null) zoomTo(t); });
   overlay.addEventListener('contextmenu', e => {
@@ -965,7 +1183,28 @@ function init() {
   });
 
   setInterval(updateStatusBar, 30000);
-  poll(true);
+
+  $('login-form').addEventListener('submit', submitLogin);
+  for (const b of document.querySelectorAll('.logout-btn')) b.addEventListener('click', logout);
+  startSession();
+}
+
+/// Asks the server how to log in and whether this browser already has; only then the first status is read.
+async function startSession() {
+  try {
+    const r = await api('session');
+    LOGIN.mode = r.mode;
+    LOGIN.host = r.dsm_host || '';
+    LOGIN.group = r.group || '';
+    LOGIN.user = r.mode === 'off' ? null : r.user;
+    updateUserBox();
+    if (r.logged_in) poll(true);
+    else showLogin();
+  } catch (e) {
+    show('start');
+    startError(e.message);
+    pollTimer = setTimeout(startSession, 5000);
+  }
 }
 
 init();

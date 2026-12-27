@@ -1,14 +1,12 @@
 // InventoryX — what can be scanned on this machine.
-// On Unraid: the whole server, array disks, pools, user shares and unassigned devices.
-// Shares are read from the underlying disks directly, not through /mnt/user.
 // On a Synology (container with the NAS mounted under IX_HOST_ROOT): the volumes, the
 // external drives and the shared folders, found through the kernel's mount table.
+// Elsewhere (development): the whole machine and the home folder, and any typed folder.
 // GPL-3.0-or-later.
 
 use crate::index::Source;
 use crate::scan::{fs_space, ScanSpec};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,9 +21,6 @@ pub struct Target {
 }
 
 pub struct Platform {
-    /// `/mnt` on Unraid; None elsewhere.
-    pub unraid_mnt: Option<PathBuf>,
-    pub pools_cfg: PathBuf,
     /// Set when running in the Synology container.
     pub synology: Option<Synology>,
 }
@@ -127,31 +122,14 @@ const DRIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn bytes(p: &Path) -> Vec<u8> { p.as_os_str().as_bytes().to_vec() }
 
-fn subdirs(p: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(p).into_iter().flatten().flatten()
-        .filter(|e| e.file_type().map_or(false, |t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    v.sort();
-    v
-}
-
 impl Platform {
     pub fn detect() -> Self {
-        let unraid = Path::new("/var/local/emhttp").is_dir() && Path::new("/boot/config").is_dir();
         let synology = std::env::var("IX_HOST_ROOT").ok()
             .map(|v| v.trim_end_matches('/').to_string()).filter(|v| v.starts_with('/'))
             .map(|v| Synology { host_root: PathBuf::from(v), mountinfo: PathBuf::from("/proc/self/mountinfo"),
                                 delete_roots: Vec::new() });
-        Platform {
-            unraid_mnt: unraid.then(|| PathBuf::from("/mnt")),
-            pools_cfg: PathBuf::from("/boot/config/pools"),
-            synology,
-        }
+        Platform { synology }
     }
-
-    pub fn is_unraid(&self) -> bool { self.unraid_mnt.is_some() }
 
     pub fn is_synology(&self) -> bool { self.synology.is_some() }
 
@@ -243,43 +221,6 @@ impl Platform {
         }
     }
 
-    fn disks(&self, mnt: &Path) -> Vec<String> {
-        let mut v: Vec<(u32, String)> = subdirs(mnt).into_iter()
-            .filter_map(|n| n.strip_prefix("disk").and_then(|d| d.parse::<u32>().ok()).map(|i| (i, n.clone())))
-            .collect();
-        v.sort();
-        v.into_iter().map(|(_, n)| n).collect()
-    }
-
-    fn pools(&self, mnt: &Path) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.pools_cfg).into_iter().flatten().flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter_map(|n| n.strip_suffix(".cfg").map(str::to_string))
-            .filter(|n| mnt.join(n).is_dir())
-            .collect();
-        v.sort();
-        v
-    }
-
-    /// Mounted array disks and pools, in display order.
-    fn volumes(&self, mnt: &Path) -> Vec<String> {
-        let mnt_dev = std::fs::metadata(mnt).map(|m| m.dev()).ok();
-        let real_mount = |n: &String| {
-            // On a real server a stopped array leaves no mount; in tests any folder counts.
-            !self.is_real() || std::fs::metadata(mnt.join(n)).map(|m| Some(m.dev()) != mnt_dev).unwrap_or(false)
-        };
-        self.disks(mnt).into_iter().chain(self.pools(mnt)).filter(real_mount).collect()
-    }
-
-    pub fn is_real(&self) -> bool { self.unraid_mnt.as_deref() == Some(Path::new("/mnt")) }
-
-    fn shares(&self, mnt: &Path) -> Vec<String> {
-        let mut all: Vec<String> = self.volumes(mnt).iter().flat_map(|v| subdirs(&mnt.join(v))).collect();
-        all.sort();
-        all.dedup();
-        all
-    }
-
     /// The folders deleting is allowed in, resolved now (links and `..` gone). One that does
     /// not exist, or lies outside the host root, is left out. Empty where deleting is not set up.
     pub fn delete_roots(&self) -> Vec<DeleteRoot> {
@@ -310,77 +251,14 @@ impl Platform {
         })
     }
 
-    /// Where the saved scan goes when left on automatic: an `inventoryx` folder inside the
-    /// `appdata` share of the first pool that has one. Never the flash drive, and never a
-    /// pool that is not mounted.
-    pub fn default_index_dir(&self) -> Option<PathBuf> {
-        let mnt = self.unraid_mnt.as_ref()?;
-        let vols = self.volumes(mnt);
-        self.pools(mnt).into_iter().filter(|p| vols.contains(p))
-            .map(|p| mnt.join(p).join("appdata"))
-            .find(|p| p.is_dir())
-            .map(|p| p.join("inventoryx"))
-    }
-
     pub fn targets(&self) -> Vec<Target> {
         if let Some(syn) = &self.synology { return self.synology_targets(syn); }
+        // Not a Synology (a development machine): the whole machine and the home folder.
         let mut out = Vec::new();
-        let Some(mnt) = &self.unraid_mnt else {
-            for (label, path) in [("Computer", "/".to_string()), ("Home", std::env::var("HOME").unwrap_or_default())] {
-                if path.is_empty() { continue; }
-                let (total, free) = fs_space(path.as_bytes());
-                out.push(Target { id: format!("path:{path}"), label: label.into(), detail: path, group: "Volumes", total, free });
-            }
-            return out;
-        };
-        let vols = self.volumes(mnt);
-        let (mut total, mut free) = (0, 0);
-        let (mut array_total, mut array_free, mut array_disks) = (0, 0, 0);
-        let mut vol_targets = Vec::new();
-        for v in &vols {
-            let p = mnt.join(v);
-            let (t, f) = fs_space(&bytes(&p));
-            total += t;
-            free += f;
-            let is_disk = v.strip_prefix("disk").map_or(false, |d| d.parse::<u32>().is_ok());
-            if is_disk {
-                array_total += t;
-                array_free += f;
-                array_disks += 1;
-            }
-            vol_targets.push(Target {
-                id: format!("{}:{v}", if is_disk { "disk" } else { "pool" }),
-                label: v.clone(), detail: p.to_string_lossy().into_owned(),
-                group: if is_disk { "Array disks" } else { "Pools" }, total: t, free: f,
-            });
-        }
-        if !vols.is_empty() {
-            out.push(Target {
-                id: "server".into(), label: "Whole server".into(),
-                detail: format!("{} disks and pools, by share", vols.len()), group: "Server", total, free,
-            });
-        }
-        if array_disks > 0 {
-            out.push(Target {
-                id: "array".into(), label: "Array".into(),
-                detail: format!("{array_disks} array disks, by share"), group: "Server",
-                total: array_total, free: array_free,
-            });
-        }
-        out.extend(vol_targets);
-        for s in self.shares(mnt) {
-            let n = vols.iter().filter(|v| mnt.join(v).join(&s).is_dir()).count();
-            out.push(Target {
-                id: format!("share:{s}"), label: s.clone(),
-                detail: format!("on {n} {}", if n == 1 { "disk" } else { "disks" }),
-                group: "Shares", total: 0, free: 0,
-            });
-        }
-        for d in subdirs(&mnt.join("disks")) {
-            let p = mnt.join("disks").join(&d);
-            let (t, f) = fs_space(&bytes(&p));
-            out.push(Target { id: format!("path:{}", p.display()), label: d, detail: p.to_string_lossy().into_owned(),
-                              group: "Unassigned devices", total: t, free: f });
+        for (label, path) in [("Computer", "/".to_string()), ("Home", std::env::var("HOME").unwrap_or_default())] {
+            if path.is_empty() { continue; }
+            let (total, free) = fs_space(path.as_bytes());
+            out.push(Target { id: format!("path:{path}"), label: label.into(), detail: path, group: "Volumes", total, free });
         }
         out
     }
@@ -388,96 +266,26 @@ impl Platform {
     pub fn spec_for(&self, id: &str) -> Option<ScanSpec> {
         if let Some(syn) = &self.synology { return self.synology_spec(syn, id); }
         let (kind, name) = id.split_once(':').unwrap_or((id, ""));
-        if kind == "path" {
-            if !name.starts_with('/') { return None; }
-            let trimmed = if name.len() > 1 { name.trim_end_matches('/') } else { name };
-            return Some(ScanSpec {
-                label: trimmed.to_string(), display_root: trimmed.as_bytes().to_vec(),
-                sources: vec![Source { label: trimmed.to_string(), path: trimmed.as_bytes().to_vec() }],
-            });
-        }
-        let mnt = self.unraid_mnt.as_ref()?;
-        let vols = self.volumes(mnt);
-        let src = |v: &String, sub: Option<&str>| {
-            let p = match sub { Some(s) => mnt.join(v).join(s), None => mnt.join(v) };
-            Source { label: v.clone(), path: bytes(&p) }
-        };
-        match kind {
-            "server" => Some(ScanSpec {
-                label: "Whole server".into(), display_root: bytes(&mnt.join("user")),
-                sources: vols.iter().map(|v| src(v, None)).collect(),
-            }),
-            "array" => {
-                let disks = self.disks(mnt);
-                let sources: Vec<Source> = vols.iter().filter(|v| disks.contains(v)).map(|v| src(v, None)).collect();
-                if sources.is_empty() { return None; }
-                // /mnt/user0 is Unraid's view of the shares without the pools.
-                Some(ScanSpec { label: "Array".into(), display_root: bytes(&mnt.join("user0")), sources })
-            }
-            "disk" | "pool" => {
-                if !vols.iter().any(|v| v == name) { return None; }
-                Some(ScanSpec { label: name.into(), display_root: bytes(&mnt.join(name)),
-                                sources: vec![src(&name.to_string(), None)] })
-            }
-            "share" => {
-                if name.is_empty() || name.contains('/') || name.starts_with('.') { return None; }
-                let sources: Vec<Source> = vols.iter().filter(|v| mnt.join(v).join(name).is_dir())
-                    .map(|v| src(v, Some(name))).collect();
-                if sources.is_empty() { return None; }
-                Some(ScanSpec { label: name.into(), display_root: bytes(&mnt.join("user").join(name)), sources })
-            }
-            _ => None,
-        }
+        if kind != "path" || !name.starts_with('/') { return None; }
+        let trimmed = if name.len() > 1 { name.trim_end_matches('/') } else { name };
+        Some(ScanSpec {
+            label: trimmed.to_string(), display_root: trimmed.as_bytes().to_vec(),
+            sources: vec![Source { label: trimmed.to_string(), path: trimmed.as_bytes().to_vec() }],
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod generic_tests {
     use super::*;
-    use crate::scan::testutil::*;
-
-    fn fake() -> (Platform, PathBuf) {
-        let root = fixture("unraid");
-        let mnt = root.join("mnt");
-        write(&mnt.join("disk1/Media/a.mkv"), 10);
-        write(&mnt.join("disk2/Media/b.mkv"), 10);
-        write(&mnt.join("disk10/media/c.mkv"), 10);
-        write(&mnt.join("cache/appdata/x"), 10);
-        write(&mnt.join("user/Media/a.mkv"), 10);
-        write(&root.join("pools/cache.cfg"), 1);
-        std::fs::create_dir_all(mnt.join("disks")).unwrap();
-        (Platform { unraid_mnt: Some(mnt.clone()), pools_cfg: root.join("pools"), synology: None }, mnt)
-    }
 
     #[test]
-    fn lists_server_disks_pools_and_shares() {
-        let (p, _) = fake();
-        let ids: Vec<String> = p.targets().into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, ["server", "array", "disk:disk1", "disk:disk2", "disk:disk10", "pool:cache",
-                         "share:Media", "share:appdata", "share:media"]);
-    }
-
-    #[test]
-    fn share_reads_underlying_disks_not_user_mount() {
-        let (p, mnt) = fake();
-        let spec = p.spec_for("share:Media").unwrap();
-        assert_eq!(spec.display_root, bytes(&mnt.join("user/Media")));
-        let paths: Vec<Vec<u8>> = spec.sources.iter().map(|s| s.path.clone()).collect();
-        let mut expected = vec![bytes(&mnt.join("disk1/Media")), bytes(&mnt.join("disk2/Media"))];
-        if !case_sensitive_fs() { expected.push(bytes(&mnt.join("disk10/Media"))); }
-        assert_eq!(paths, expected);
-        assert_eq!(p.spec_for("server").unwrap().sources.len(), 4);
-        let array = p.spec_for("array").unwrap();
-        assert_eq!(array.sources.len(), 3, "array disks only, no pools");
-        assert_eq!(array.display_root, bytes(&mnt.join("user0")));
-        assert!(p.spec_for("share:../etc").is_none());
-        assert!(p.spec_for("share:Nope").is_none());
-        assert!(p.spec_for("disk:user").is_none());
-        assert!(p.spec_for("path:relative").is_none());
-        assert_eq!(p.default_index_dir(), Some(mnt.join("cache/appdata/inventoryx")));
-        let none = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None };
-        assert_eq!(none.default_index_dir(), None);
+    fn a_machine_that_is_not_a_synology_scans_only_a_typed_folder() {
+        let p = Platform { synology: None };
         assert_eq!(p.spec_for("path:/tmp/").unwrap().display_root, b"/tmp".to_vec());
+        for id in ["path:relative", "path:", "share:x", "server", "vol:volume1", "nope"] {
+            assert!(p.spec_for(id).is_none(), "{id}");
+        }
     }
 }
 
@@ -510,8 +318,7 @@ mod synology_tests {
         let mountinfo = root.join("mountinfo");
         std::fs::write(&mountinfo, table).unwrap();
         let syn = Synology { host_root: host.clone(), mountinfo, delete_roots: Vec::new() };
-        (Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
-                    synology: Some(syn) }, host)
+        (Platform { synology: Some(syn) }, host)
     }
 
     #[test]
@@ -551,7 +358,7 @@ mod synology_tests {
         assert_eq!(t[3].detail, "ext4, /dev/usb1p1, read-only");
         assert_eq!((t[0].group, t[1].group, t[4].group), ("Volumes", "External drives", "Shared folders"));
         assert!(t[0].total > 0 && t[1].total > 0);
-        assert!(p.is_synology() && !p.is_unraid() && p.delete_facts().is_none() && p.delete_roots().is_empty());
+        assert!(p.is_synology() && p.delete_facts().is_none() && p.delete_roots().is_empty());
     }
 
     #[test]
@@ -626,7 +433,7 @@ mod synology_tests {
         assert!(f.mount_points.contains(&bytes(&host.join("volumeUSB1/usbshare1-1"))));
         assert!(f.mount_points.contains(&bytes(&host.join("volumeSATA1/satashare1-1"))));
         // not on a machine that is not a Synology, whatever is set
-        let other = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None };
+        let other = Platform { synology: None };
         assert!(other.delete_facts().is_none() && other.delete_roots().is_empty());
         // without a mount table the facts have none, so the rules refuse everything
         std::fs::remove_file(&p.synology.as_ref().unwrap().mountinfo).unwrap();

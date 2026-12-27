@@ -202,7 +202,7 @@ impl Index {
         }
     }
 
-    /// Path as the user knows it (for a share: under `/mnt/user`).
+    /// Path as the user knows it (the NAS path, such as `/volume1/photo/a.jpg`).
     pub fn display_path(&self, id: u32) -> Vec<u8> {
         let mut p = self.display_root.clone();
         self.relative(id, &mut p);

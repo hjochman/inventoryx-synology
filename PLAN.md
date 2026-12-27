@@ -3,6 +3,8 @@
 Status: **in Umsetzung, Phasen 0 bis 6 und Phase 7 Teil a (`IX_AUTH`), Teil b (Löschen, Backend) und Teil c (Lösch-Dialoge in `web/`) sind im Code fertig, als Nächstes kommen der Test auf der NAS und die Prüfung im Browser.** Siehe „Stand und nächste Schritte“ am Ende. Basis ist dieser Fork von `DanITman/inventoryx` (GPL-3.0-or-later).
 Baseline: `cargo test` läuft lokal (macOS, Rust 1.101 über `brew install rustup`), Ausgangsstand 54, jetzt 80 grüne Tests.
 
+> **Nächster Schritt:** Die neue Anmeldung (DSM-Konten, Login-Dialog, HTTPS mit Zertifikat-Pinning, Gruppe, siehe [`PLAN-LOGIN.md`](PLAN-LOGIN.md)) ist bis Schritt L5 im Code fertig (129 Tests). Offen ist L6: der Test auf der NAS (welcher Gruppen-Weg geht, echtes DSM-Zertifikat, Zwei-Faktor, DSM-Firewall) und die Prüfung der Oberfläche im Browser.
+
 ## Ziel
 
 Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synology läuft.
@@ -18,7 +20,7 @@ Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synolo
 | Frage | Entscheidung |
 |---|---|
 | Externe Laufwerke | automatisch anzeigen **und merken**: zuletzt gesehene Laufwerke bleiben mit ihrem letzten Scan sichtbar (offline markiert) |
-| Authentifizierung | **Standard: aus** (Entscheidung des Eigners: die meisten nutzen es lokal und ohne Löschen). Mit `IX_USER`/`IX_PASSWORD` an (HTTP Basic Auth, ein Benutzer), HTTPS über den DSM-Reverse-Proxy; mit `IX_DELETE_ROOTS` Pflicht. **Abschaltbar, solange alles nur lesend eingebunden ist:** `.env` bekommt `IX_AUTH=off`. Sobald das Löschen aktiviert wird (`IX_DELETE_ROOTS` gesetzt), ist die Anmeldung **zwingend**, `IX_AUTH=off` führt dann zum Startfehler (siehe „Löschen“). Umgesetzt wird das in Phase 7, vorher bleibt die Anmeldung für jede Nicht-Loopback-Adresse Pflicht |
+| Authentifizierung | **Standard: `IX_AUTH=dsm`** (seit `PLAN-LOGIN.md`): Anmeldedialog mit Sitzungs-Cookie, Prüfung bei DSM per HTTPS mit Zertifikat-Pinning, Zugriff über eine DSM-Gruppe (Vorgabe `administrators`); `IX_AUTH=local` mit `IX_USER`/`IX_PASSWORD` (ein Benutzer), HTTPS zum Browser über den DSM-Reverse-Proxy; mit `IX_DELETE_ROOTS` Pflicht. Die frühere Vorgabe „aus“ gilt nicht mehr. **Abschaltbar, solange alles nur lesend eingebunden ist:** `.env` bekommt `IX_AUTH=off`. Sobald das Löschen aktiviert wird (`IX_DELETE_ROOTS` gesetzt), ist die Anmeldung **zwingend**, `IX_AUTH=off` führt dann zum Startfehler (siehe „Löschen“). Umgesetzt wird das in Phase 7, vorher bleibt die Anmeldung für jede Nicht-Loopback-Adresse Pflicht |
 | Systemordner | `@eaDir`, `#snapshot` und `@sharesnap` standardmäßig ausgeblendet, per Schalter sichtbar. `#recycle` wird gezählt |
 | Sprache | Deutsch und Englisch, Umschalter im UI, Vorgabe nach Browser-Sprache |
 | Löschen | **standardmäßig aus**, im UI einschaltbar, nur mit Prüfungen und Sicherheitsabfragen (siehe unten) |
@@ -53,7 +55,7 @@ Warum HFS+ bisher: Hardlinks und direktes Lesen am Mac. Unter DSM ist HFS+ zum S
 ```mermaid
 flowchart LR
   B[Browser] -->|HTTPS| RP[DSM Reverse Proxy]
-  RP -->|Basic Auth| C["Container inventoryx serve --listen 0.0.0.0:7878"]
+  RP -->|Login-Dialog, Cookie| C["Container inventoryx serve --listen 0.0.0.0:7878"]
   C -->|"/host read-only, rslave"| H["Host-/ : volume1, volumeUSB1, volumeSATA1"]
   C --> D[("/data: Scans, bekannte Laufwerke, Einstellungen, Audit-Log")]
 ```
@@ -105,7 +107,7 @@ Die neue Plattform `Synology` (Erkennung über `IX_HOST_ROOT` oder `/host/etc/sy
 
 - `/data/drives.json` (`src/known.rs`) speichert pro externem Laufwerk Mount-Name (Schlüssel), Anzeigename, Detailtext, Gesamtgröße und den Zeitpunkt des letzten Sichtens. Geschrieben wird nur bei Änderung oder nach einer Stunde. Ein Laufwerk ohne Antwort (Größe 0) ändert nichts. **Vereinfachung:** Wird im selben Einschub ein anderes Laufwerk gesteckt, gilt es als dasselbe (der Schlüssel ist der Mount-Name, kein Fingerabdruck aus Gerät oder Größe).
 - Das Laufwerk fehlt aktuell: grau mit „Not connected, last seen …“, der letzte Scan lässt sich über „Open last scan“ weiter ansehen.
-- `persist.rs` speichert **einen Scan pro Ziel** (`scan-<Hash des Ziels>.ixindex`, Dateiformat Version 2, Kopfdaten für die Liste am Dateianfang). Beim Start öffnet sich der zuletzt fertige Scan.
+- `persist.rs` speichert **mehrere Scans pro Ziel** (`scan-<Hash des Ziels>-<Zeit in ms>.ixindex`, Dateiformat Version 3, Kopfdaten für die Liste am Dateianfang; Byte 9 = angeheftet, Byte 10 = mit Systemordnern; der alte Name ohne Zeit wird weiter gelesen). Rotation: pro Ziel bleiben die neuesten `IX_KEEP_SCANS` (Standard 30) ungepinnten Scans, angeheftete bleiben immer, beschädigte Dateien (älter als 1 Stunde) werden entfernt. Sie läuft beim Start, nach jedem Scan und alle 24 Stunden im Hintergrund, ohne Neustart. API: `GET /api/scans`, `POST /api/pin`, `POST /api/scan-remove`, `POST /api/open` mit `finished_ms`. Alte Beschreibung: Beim Start öffnet sich der zuletzt fertige Scan.
 - Schnittstellen: `POST /api/open {target}` (gespeicherten Scan öffnen, 404 wenn keiner da ist), `POST /api/forget {target}` (nur getrennte `ext:`-Laufwerke, entfernt Eintrag und eigene Scan-Datei), `GET /api/targets` liefert pro Ziel `present`, `saved {finished, files, physical}` und bei getrennten Laufwerken `last_seen`.
 
 ### Umgesetzte Erkennung (Abweichungen vom Entwurf oben)
@@ -239,6 +241,7 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 | 5 | **Code fertig:** `scan::start_with(.., hide_system)` überspringt Ordner namens `@eaDir`, `#snapshot`, `@sharesnap` (Dateien gleichen Namens nicht). `POST /api/scan` nimmt `system: true`, Startseite hat dazu ein Häkchen. `#recycle` wird immer gezählt. Die ausgeblendeten Ordner fehlen in der Summe (sie weicht dann von `du` ab). Offen: Größen auf der NAS gegen DSM prüfen | 80 Tests grün (Fixture mit erfundenen Namen) |
 | 6 | **Code fertig:** `web/i18n.js` (Deutsch/Englisch, Umschalter „DE/EN“ auf Startseite und Werkzeugleiste, Vorgabe nach Browser-Sprache, Speicherung in `localStorage`), alle festen UI-Texte, Mehrzahl, Zahlen- und Zeitformat je Sprache. Unraid-Texte und „Show in File Manager“ entfernt, 401-Meldung neutral. Gruppen, Laufwerksdetails und die festen Dateiarten übersetzt die UI. **Offen:** Fehlertexte des Servers bleiben englisch (der geplante `code` fehlt noch, die Lösch-Fehler entstehen in Phase 7 neu); Dateiarten mit Eigennamen (z. B. „Matroska Video“) bleiben englisch; Aussehen im Browser ungeprüft | `node --check`, Wörterbuch-Test unter Node (beide Sprachen gleiche Schlüssel), 80 Tests grün |
 | 4 | **Hardlinks: Code fertig** (Reihenfolge 5, 6, 4, 7): deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“, Dateiformat v3. Tests: Reihenfolge, echte Größen, „gibt frei“, Speichern, API; Summe gleich `du` auf zwei echten Ordnern. **Offen:** Test auf dem echten Laufwerk, RAM bei Millionen Dateien | `cargo test` (84), `du`-Vergleich |
+| 7b+ | **Anmeldung mit Dialog und DSM-Konten (`IX_AUTH=dsm`, Vorgabe) im Code fertig** (`PLAN-LOGIN.md` L1 bis L5): `src/dsm.rs` (HTTPS mit Fingerabdruck-Prüfung, Gruppen-Probe), `src/auth.rs` (Sitzungen), Dialog in `web/`, Löschen mit Passwort-Prüfung bei DSM und Benutzer im Audit-Log. **Offen (L6):** Test auf der NAS (Gruppen-Weg, echtes Zertifikat, 2FA-Konto, DSM-Firewall aus dem Container) und Prüfung im Browser | 129 Tests, darunter ein TLS-Fake-DSM mit selbst signiertem Zertifikat |
 | 7 | Löschen mit Aktivierungsdialog, Pfad-Bestätigung, Audit-Log, optional `#recycle`. Dazu `IX_AUTH=off` (Anmeldung abschaltbar nur ohne `IX_DELETE_ROOTS`, sonst Startfehler). **Teil a fertig:** `IX_AUTH`-Schalter und Startregel (`Auth::setup`, `Access.auth_off`, Compose, `.env.example`); `IX_DELETE_ROOTS` wird bisher nur geprüft, noch nicht ausgewertet. **Teil b Backend fertig:** `IX_DELETE_ROOTS` ausgewertet, Guard für Synology (Roots, Volumes, Mount-Punkte, `@`-Ordner, `#snapshot`), `ST_RDONLY`-Prüfung, `POST /api/delete-enable`/`delete-disable` (Passwort, Haken, Laufwerksname, 30 Minuten), Pfad-Bestätigung, Passwort bei Shares, `#recycle`, `/data/audit.log`, Neuzuordnung des zählenden Hardlinks in `mark_removed`; (inzwischen 96 Tests). **Teil c Oberfläche im Code fertig:** Aktivierungsdialog, Banner mit Restzeit, Löschdialog mit Pfad-Eingabe, Passwort und Papierkorb-Haken, zweisprachig (`node --check`, Schlüsselvergleich en/de, 94 Tests, Auslieferung per `curl` geprüft). **Offen:** Test auf der NAS, Prüfung im Browser, eigene Compose-Datei mit `DAC_OVERRIDE`/`FOWNER` | Tests mit Recorder (auch: Start mit `IX_AUTH=off` und `IX_DELETE_ROOTS` schlägt fehl), manueller Test mit Testordner |
 
 Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen sinnvollen Lösch-Dialog auf dem Backup-Laufwerk ist.

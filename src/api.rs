@@ -29,13 +29,18 @@ pub struct Loaded {
     pub has_removals: bool,
     /// Part of the scan is on ZFS, which InventoryX has not been tested on.
     pub zfs: bool,
+    /// The scan included the Synology system folders.
+    pub system: bool,
+    /// The saved copy is pinned, so rotation never removes it.
+    pub pinned: bool,
 }
+
+/// How many unpinned saved scans of a target are kept unless `IX_KEEP_SCANS` says otherwise.
+pub const DEFAULT_KEEP_SCANS: usize = 30;
 
 /// Where the finished scan is saved so it survives a restart.
 pub enum Store {
     Off,
-    /// The `appdata` share of a pool, worked out when needed (pools mount after boot).
-    Auto,
     Dir(std::path::PathBuf),
 }
 
@@ -62,7 +67,8 @@ pub struct App {
     /// The function that removes a path from disk. Always `remove::remove`, except in
     /// tests, which substitute a recorder so that no test ever deletes anything.
     remover: crate::remove::Remover,
-    /// The login, to ask for the password again. Without one nothing can be deleted.
+    /// The login: it tells who is logged in and asks for the password again before deleting.
+    /// Without one (IX_AUTH=off) every route is open and nothing can be deleted.
     auth: Option<Arc<Auth>>,
     /// Deleting is switched on until then. In memory only: a restart switches it off.
     delete_until: Mutex<Option<Instant>>,
@@ -70,6 +76,8 @@ pub struct App {
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
     /// Whether the filesystem holding a path is mounted read-only. Tests replace it.
     read_only: fn(&[u8]) -> bool,
+    /// Unpinned saved scans kept per target; 0 keeps every scan (`IX_KEEP_SCANS`).
+    keep_scans: std::sync::atomic::AtomicUsize,
 }
 
 /// How long deleting stays switched on after the password was typed.
@@ -120,6 +128,8 @@ fn text(b: &[u8]) -> String { String::from_utf8_lossy(b).into_owned() }
 
 /// What the page sends to delete something.
 struct DeleteReq<'a> {
+    /// Who is logged in, for the audit log and the password check.
+    user: &'a str,
     scan: &'a str,
     id: u32,
     token: &'a str,
@@ -199,7 +209,30 @@ impl App {
             delete_until: Mutex::new(None),
             clock: Box::new(Instant::now),
             read_only: scan::is_read_only,
+            keep_scans: std::sync::atomic::AtomicUsize::new(DEFAULT_KEEP_SCANS),
         })
+    }
+
+    pub fn set_keep_scans(&self, keep: usize) { self.keep_scans.store(keep, Relaxed); }
+
+    /// Removes saved scans beyond the number to keep, and damaged files. Logs a line only
+    /// when something was removed.
+    pub fn housekeeping(&self) {
+        let Some(dir) = self.store_dir() else { return };
+        let r = crate::persist::rotate(&dir, self.keep_scans.load(Relaxed));
+        if r.old > 0 || r.damaged > 0 {
+            crate::log::info(&format!("housekeeping: removed {} old scans, {} damaged files", r.old, r.damaged));
+        }
+    }
+
+    /// Runs `housekeeping` once every 24 hours for as long as the program runs.
+    pub fn spawn_housekeeping(self: &Arc<Self>) {
+        let app = self.clone();
+        let spawned = std::thread::Builder::new().name("housekeeping".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(24 * 3600));
+            app.housekeeping();
+        });
+        if let Err(e) = spawned { crate::log::info(&format!("housekeeping could not be started: {e}")); }
     }
 
     /// Seconds deleting stays switched on; 0 when it is off.
@@ -219,12 +252,11 @@ impl App {
     /// Appends one line to `audit.log` in the data folder: time, user, action, path, files,
     /// bytes and result, separated by tabs. The password never goes in. The file is created
     /// readable by the owner only.
-    fn audit(&self, action: &str, path: &str, files: u64, bytes: u64, result: &str) -> std::io::Result<()> {
+    fn audit(&self, user: &str, action: &str, path: &str, files: u64, bytes: u64, result: &str) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let file = self.store_dir().map(|d| d.join("audit.log"))
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "there is no data folder for it"))?;
-        let user = self.auth.as_ref().map_or_else(|| "-".to_string(), |a| a.user());
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let line = format!("{}\t{}\t{action}\t{}\t{files}\t{bytes}\t{}\n",
                            iso_utc(secs), clean(&user), clean(path), clean(result));
@@ -232,16 +264,16 @@ impl App {
     }
 
     /// Switches deleting on for 30 minutes after the password was typed again.
-    fn delete_enable(&self, body: &Value) -> Result<Value, (u16, String)> {
+    fn delete_enable(&self, user: &str, body: &Value) -> Result<Value, (u16, String)> {
         let drive = body["drive"].as_str().unwrap_or("");
-        let r = self.enable_checked(body, drive);
+        let r = self.enable_checked(user, body, drive);
         if let Err((code, why)) = &r {
-            if *code != 500 { let _ = self.audit("enable", drive, 0, 0, &format!("refused: {why}")); }
+            if *code != 500 { let _ = self.audit(user, "enable", drive, 0, 0, &format!("refused: {why}")); }
         }
         r
     }
 
-    fn enable_checked(&self, body: &Value, drive: &str) -> Result<Value, (u16, String)> {
+    fn enable_checked(&self, user: &str, body: &Value, drive: &str) -> Result<Value, (u16, String)> {
         let Some(auth) = &self.auth else { return Err((403, "Deleting needs the login.".into())) };
         let roots = self.platform.delete_roots();
         if roots.is_empty() {
@@ -253,21 +285,22 @@ impl App {
         if !roots.iter().any(|r| r.name == drive) {
             return Err((400, "Type the name of the drive exactly.".into()));
         }
-        match auth.check_password(body["password"].as_str().unwrap_or("")) {
+        match auth.check_password(user, body["password"].as_str().unwrap_or("")) {
             Login::Allowed => {}
             Login::Denied => return Err((403, "Wrong password.".into())),
             Login::Locked => return Err((429, "Too many failed attempts, try again later.".into())),
+            Login::Unavailable => return Err((503, "The password could not be checked.".into())),
         }
         // Without a log nothing may be deleted, so do not even switch it on.
-        self.audit("enable", drive, 0, 0, "ok")
+        self.audit(user, "enable", drive, 0, 0, "ok")
             .map_err(|e| (500, format!("The audit log cannot be written ({e}). Deleting stays off.")))?;
         *self.delete_until.lock().unwrap() = Some((self.clock)() + DELETE_WINDOW);
         Ok(json!({ "ok": true, "remaining": DELETE_WINDOW.as_secs() }))
     }
 
-    fn delete_disable(&self) -> Value {
+    fn delete_disable(&self, user: &str) -> Value {
         *self.delete_until.lock().unwrap() = None;
-        let _ = self.audit("disable", "-", 0, 0, "ok");
+        let _ = self.audit(user, "disable", "-", 0, 0, "ok");
         json!({ "ok": true })
     }
 
@@ -374,10 +407,6 @@ impl App {
 
     fn log(&self, line: &str) {
         eprintln!("inventoryx: {line}");
-        // The log above lives in memory; the system log is what an owner will look in.
-        if self.platform.is_real() {
-            let _ = std::process::Command::new("logger").args(["-t", "inventoryx", "--", line]).status();
-        }
     }
 
     /// Starts deleting node `id` for good (or moving it to the recycle bin), if every guard
@@ -391,7 +420,7 @@ impl App {
             .unwrap_or_else(|| ("-".to_string(), 0, 0));
         let result = self.delete_checked_and_start(r, action);
         if let Err((_, why)) = &result {
-            let _ = self.audit(action, &path, files, bytes, &format!("refused: {why}"));
+            let _ = self.audit(r.user, action, &path, files, bytes, &format!("refused: {why}"));
         }
         result
     }
@@ -415,7 +444,7 @@ impl App {
             return Err((400, "Type the full path exactly to confirm.".into()));
         }
         if c.needs_password {
-            let login = self.auth.as_ref().map(|a| a.check_password(r.password));
+            let login = self.auth.as_ref().map(|a| a.check_password(r.user, r.password));
             match login {
                 Some(Login::Allowed) => {}
                 Some(Login::Locked) => return Err((429, "Too many failed attempts, try again later.".into())),
@@ -432,13 +461,13 @@ impl App {
         let label = c.path.clone();
         drop(l);
         // No unlogged deletes: if the line cannot be written, nothing happens.
-        self.audit(action, &c.path, c.files, c.bytes, "started")
+        self.audit(r.user, action, &c.path, c.files, c.bytes, "started")
             .map_err(|e| (500, format!("The audit log cannot be written ({e}). Nothing was changed.")))?;
 
         let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
         *self.del_job.lock().unwrap() = DelJob { active: true, label: label.clone(), total: c.files, done: done.clone(), error: None };
         let app = self.clone();
-        let (files, bytes) = (c.files, c.bytes);
+        let (files, bytes, user) = (c.files, c.bytes, r.user.to_string());
         let spawned = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
             let mut error = None;
             for p in &c.paths {
@@ -475,13 +504,13 @@ impl App {
                     }
                 };
                 if let (Some(loaded), Some(dir)) = (updated, app.store_dir()) {
-                    *app.saved.lock().unwrap() = crate::persist::save(&dir, &loaded.index, &loaded.target)
+                    *app.saved.lock().unwrap() = crate::persist::save(&dir, &loaded.index, &loaded.target, loaded.system)
                         .map(|_| Some(dir.to_string_lossy().into_owned()))
                         .map_err(|e| format!("The scan could not be saved to {}: {e}", dir.display()));
                 }
             }
             let result = match &error { None => "ok".to_string(), Some(e) => format!("failed: {e}") };
-            if let Err(e) = app.audit(action, &label, c.files, c.bytes, &result) {
+            if let Err(e) = app.audit(&user, action, &label, c.files, c.bytes, &result) {
                 app.log(&format!("the audit log could not be written: {e}"));
             }
             let mut job = app.del_job.lock().unwrap();
@@ -500,7 +529,6 @@ impl App {
     fn store_dir(&self) -> Option<std::path::PathBuf> {
         match &self.store {
             Store::Off => None,
-            Store::Auto => self.platform.default_index_dir(),
             Store::Dir(d) => Some(d.clone()),
         }
     }
@@ -513,9 +541,10 @@ impl App {
         if crate::persist::list(&dir).is_empty() { return; }
         self.load_settled.store(true, Relaxed);
         // Of all saved scans (one per target) the one finished last.
-        if let Some((index, target)) = crate::persist::load_latest(&dir) {
+        if let Some((index, target, saved)) = crate::persist::load_latest(&dir) {
             let mut loaded = App::finish(index, target);
             loaded.from_disk = true;
+            (loaded.system, loaded.pinned) = (saved.system, saved.pinned);
             let mut slot = self.loaded.write().unwrap();
             if slot.is_none() {
                 crate::log::info(&format!("loaded the saved scan of {}", loaded.index.label));
@@ -541,8 +570,6 @@ impl App {
                 info(&format!("drive: {} ({}), {} used of {}", t.label, t.detail,
                               crate::log::size(t.total.saturating_sub(t.free)), crate::log::size(t.total)));
             }
-        } else if self.platform.is_unraid() {
-            info("platform: Unraid");
         } else {
             info("platform: generic Linux/Unix (no drive list, enter a folder to scan)");
         }
@@ -550,7 +577,12 @@ impl App {
             None => info("saved scans: off, a scan is lost when the server stops"),
             Some(dir) => {
                 let saved = crate::persist::list(&dir);
-                info(&format!("saved scans: {} in {}", saved.len(), dir.display()));
+                info(&format!("saved scans: {} in {}, {} pinned", saved.len(), dir.display(),
+                              saved.iter().filter(|s| s.pinned).count()));
+                match self.keep_scans.load(Relaxed) {
+                    0 => info("saved scans: keeping all of them (IX_KEEP_SCANS=0)"),
+                    n => info(&format!("saved scans: keeping the newest {n} per drive, pinned ones stay")),
+                }
                 for s in saved {
                     info(&format!("saved scan: {} ({} files, {})", s.label, s.files, crate::log::size(s.physical)));
                 }
@@ -568,15 +600,17 @@ impl App {
         info("ready");
     }
 
-    /// Opens the saved scan of `target` instead of scanning, for example of a drive that
-    /// is not connected right now.
-    pub fn open_saved(&self, target: &str) -> Result<(), (u16, String)> {
+    /// Opens the saved scan of `target` (the one finished at `finished_ms`, else the newest)
+    /// instead of scanning, for example of a drive that is not connected right now.
+    pub fn open_saved(&self, target: &str, finished_ms: Option<u64>) -> Result<(), (u16, String)> {
         let dir = self.store_dir().ok_or((404, "This server has no folder for saved scans".to_string()))?;
         if self.job.lock().unwrap().running { return Err((409, "A scan is already running".into())); }
         if self.del_job.lock().unwrap().active { return Err((409, "A delete is still running".into())); }
-        let (index, target) = crate::persist::load(&dir, target).ok_or((404, "There is no saved scan of this".to_string()))?;
+        let (index, target, saved) = crate::persist::load(&dir, target, finished_ms)
+            .ok_or((404, "There is no saved scan of this".to_string()))?;
         let mut loaded = App::finish(index, target);
         loaded.from_disk = true;
+        (loaded.system, loaded.pinned) = (saved.system, saved.pinned);
         *self.loaded.write().unwrap() = Some(Arc::new(loaded));
         self.load_settled.store(true, Relaxed);
         *self.saved.lock().unwrap() = Ok(Some(dir.to_string_lossy().into_owned()));
@@ -616,18 +650,57 @@ impl App {
             if dirty { let _ = crate::known::save(dir, &known); }
             gone = known.into_iter().filter(|k| !present.iter().any(|t| t.id == k.id)).collect();
         }
-        let saved_of = |id: &str| saved.iter().find(|s| s.target == id)
-            .map(|s| json!({ "finished": s.finished_ms / 1000, "files": s.files, "physical": s.physical }));
+        // `saved` is newest first, so the first scan of a target is its newest.
+        let saved_of = |id: &str| saved.iter().find(|s| s.target == id).map(|s| json!({
+            "finished": s.finished_ms / 1000, "files": s.files, "physical": s.physical,
+            "system": s.system, "pinned": s.pinned }));
+        let count_of = |id: &str| saved.iter().filter(|s| s.target == id).count();
         let mut items: Vec<Value> = present.into_iter().map(|t| json!({
             "id": t.id, "label": t.label, "detail": t.detail, "group": t.group,
-            "total": t.total, "free": t.free, "present": true, "saved": saved_of(&t.id) })).collect();
+            "total": t.total, "free": t.free, "present": true, "saved": saved_of(&t.id),
+            "saved_count": count_of(&t.id) })).collect();
         // Drives that are gone sit with the external drives, ahead of the shared folders.
         let at = items.iter().position(|i| i["group"] == "Shared folders").unwrap_or(items.len());
         let absent = gone.iter().map(|k| json!({
             "id": k.id, "label": k.label, "detail": "not connected", "group": "External drives",
-            "total": k.total, "free": 0, "present": false, "last_seen": k.last_seen, "saved": saved_of(&k.id) }));
+            "total": k.total, "free": 0, "present": false, "last_seen": k.last_seen, "saved": saved_of(&k.id),
+            "saved_count": count_of(&k.id) }));
         items.splice(at..at, absent);
         json!({ "targets": items })
+    }
+
+    /// Every saved scan of every target, newest first, and the space they take.
+    fn scans_json(&self) -> Value {
+        let saved = self.store_dir().map(|d| crate::persist::list(&d)).unwrap_or_default();
+        let current = self.loaded().map(|l| (l.target.clone(), l.id));
+        let scans: Vec<Value> = saved.iter().map(|s| json!({
+            "target": s.target, "label": s.label, "finished": s.finished_ms / 1000, "finished_ms": s.finished_ms,
+            "files": s.files, "physical": s.physical, "bytes": s.bytes, "pinned": s.pinned, "system": s.system,
+            "current": current.as_ref().map_or(false, |(t, id)| *t == s.target && *id == s.finished_ms),
+        })).collect();
+        json!({ "keep": self.keep_scans.load(Relaxed), "total_bytes": saved.iter().map(|s| s.bytes).sum::<u64>(), "scans": scans })
+    }
+
+    /// Pins or unpins one saved scan.
+    fn pin_saved(&self, target: &str, finished_ms: u64, pinned: bool) -> Result<(), (u16, String)> {
+        let dir = self.store_dir().ok_or((404, "This server has no folder for saved scans".to_string()))?;
+        let found = crate::persist::set_pinned(&dir, target, finished_ms, pinned)
+            .map_err(|e| (500, format!("Could not pin the saved scan: {e}")))?;
+        if !found { return Err((404, "There is no saved scan of this".into())); }
+        if let Some(arc) = self.loaded.write().unwrap().as_mut() {
+            if arc.target == target && arc.id == finished_ms { Arc::make_mut(arc).pinned = pinned; }
+        }
+        Ok(())
+    }
+
+    /// Removes one saved scan file. A scan that is open stays open.
+    fn remove_saved(&self, target: &str, finished_ms: u64) -> Result<(), (u16, String)> {
+        let dir = self.store_dir().ok_or((404, "This server has no folder for saved scans".to_string()))?;
+        match crate::persist::remove(&dir, target, finished_ms) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err((404, "There is no saved scan of this".into())),
+            Err(e) => Err((500, format!("Could not remove the saved scan: {e}"))),
+        }
     }
 
     pub fn finish(index: Index, target: String) -> Loaded {
@@ -637,7 +710,7 @@ impl App {
         let id = index.finished.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let has_removals = index.nodes.iter().any(|n| n.is_removed());
         let zfs = scan::any_on_filesystem(index.sources.iter().map(|s| s.path.as_slice()), "zfs");
-        Loaded { index, colors, id, target, from_disk: false, has_removals, zfs }
+        Loaded { index, colors, id, target, from_disk: false, has_removals, zfs, system: false, pinned: false }
     }
 
     /// Starts a scan in the background. Fails if one is already running.
@@ -670,15 +743,18 @@ impl App {
                     let r = &index.nodes[0];
                     crate::log::info(&format!("scan finished: {} — {} files, {} on disk, {:.1} s, {} folders unreadable",
                         index.label, r.files, crate::log::size(r.physical), index.duration.as_secs_f64(), index.unreadable));
-                    let loaded = Arc::new(App::finish(index, target));
+                    let mut loaded = App::finish(index, target);
+                    loaded.system = show_system;
+                    let loaded = Arc::new(loaded);
                     // Ready to browse first; saving a large index takes a moment.
                     *app.loaded.write().unwrap() = Some(loaded.clone());
                     *app.saved.lock().unwrap() = match app.store_dir() {
                         None => Ok(None),
-                        Some(dir) => crate::persist::save(&dir, &loaded.index, &loaded.target)
+                        Some(dir) => crate::persist::save(&dir, &loaded.index, &loaded.target, show_system)
                             .map(|_| Some(dir.to_string_lossy().into_owned()))
                             .map_err(|e| format!("The scan could not be saved to {}: {e}", dir.display())),
                     };
+                    if matches!(&*app.saved.lock().unwrap(), Ok(Some(_))) { app.housekeeping(); }
                 }
                 Err(scan::ScanError::Cancelled) => crate::log::info("scan cancelled"),
                 Err(e) => {
@@ -721,7 +797,7 @@ impl App {
         };
         let mut v = json!({
             "state": state,
-            "platform": if self.platform.is_unraid() { "unraid" } else if self.platform.is_synology() { "synology" } else { "generic" },
+            "platform": if self.platform.is_synology() { "synology" } else { "generic" },
             "version": env!("CARGO_PKG_VERSION"),
             "can_delete": !roots.is_empty(),
             "delete_active": remaining > 0,
@@ -748,6 +824,7 @@ impl App {
                 "finished": l.id / 1000, "duration_ms": ix.duration.as_millis() as u64,
                 "memory": ix.memory_bytes(), "fs_total": ix.fs_total, "fs_free": ix.fs_free,
                 "other": ix.other_space(), "from_disk": l.from_disk, "zfs": l.zfs,
+                "pinned": l.pinned, "system": l.system,
                 "saved_to": self.saved.lock().unwrap().clone().ok().flatten(),
                 "save_error": self.saved.lock().unwrap().clone().err(),
                 "sources": ix.sources.iter().map(|s| s.label.clone()).collect::<Vec<_>>(),
@@ -756,9 +833,43 @@ impl App {
         v
     }
 
+    /// What the login page needs to know: how to log in, and whether this browser already has.
+    fn session_json(&self, req: &Request) -> Value {
+        let Some(auth) = &self.auth else { return json!({ "mode": "off", "logged_in": true, "user": null }) };
+        json!({
+            "mode": auth.mode(), "logged_in": req.user.is_some(), "user": req.user,
+            "dsm_host": auth.dsm().map(|d| d.address()), "group": auth.dsm().map(|d| d.group()),
+        })
+    }
+
+    fn login(&self, req: &Request) -> Response {
+        let Some(auth) = &self.auth else { return Response::coded(404, "login_off", "The login is switched off.") };
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let text_of = |k: &str| body[k].as_str().unwrap_or("");
+        match auth.login(text_of("user"), text_of("password"), Some(text_of("otp"))) {
+            Ok(token) => {
+                let mut r = Response::json(json!({ "ok": true, "user": text_of("user").trim() }));
+                r.headers.push(("Set-Cookie", format!("{}={token}; Path=/; HttpOnly; SameSite=Strict{}",
+                                                      crate::auth::COOKIE, if req.https { "; Secure" } else { "" })));
+                r
+            }
+            Err(e) => Response::coded(e.status, e.code, e.message),
+        }
+    }
+
+    fn logout(&self, req: &Request) -> Response {
+        if let Some(auth) = &self.auth {
+            if let Some(t) = crate::auth::cookie_token(&req.cookie) { auth.logout(t); }
+        }
+        let mut r = Response::json(json!({ "ok": true }));
+        r.headers.push(("Set-Cookie", format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+                                              crate::auth::COOKIE, if req.https { "; Secure" } else { "" })));
+        r
+    }
+
     pub fn handle(self: &Arc<Self>, req: Request) -> Response {
         let path = req.path.trim_end_matches('/');
-        let stat = |ct: &'static str, body: &str| Response { status: 200, content_type: ct, body: body.as_bytes().to_vec() };
+        let stat = |ct: &'static str, body: &str| Response { status: 200, content_type: ct, body: body.as_bytes().to_vec(), headers: Vec::new() };
         match (req.method.as_str(), path) {
             ("GET", "" | "/index.html") => return stat("text/html; charset=utf-8", INDEX_HTML),
             ("GET", "/app.js") => return stat("text/javascript; charset=utf-8", APP_JS),
@@ -766,6 +877,20 @@ impl App {
             ("GET", "/treemap.js") => return stat("text/javascript; charset=utf-8", TREEMAP_JS),
             ("GET", "/outline.js") => return stat("text/javascript; charset=utf-8", OUTLINE_JS),
             ("GET", "/style.css") => return stat("text/css; charset=utf-8", STYLE_CSS),
+            // These need no login: the health check, the login page's questions and the login itself.
+            ("GET", "/api/ping") => return Response::json(json!({ "ok": true })),
+            ("GET", "/api/session") => return Response::json(self.session_json(&req)),
+            ("POST", "/api/login") => return self.login(&req),
+            ("POST", "/api/logout") => return self.logout(&req),
+            _ => {}
+        }
+        // Everything else under /api/ needs a session when the login is on. 401 as JSON, never
+        // a WWW-Authenticate: the page shows its own login.
+        if self.auth.is_some() && req.user.is_none() && path.starts_with("/api/") {
+            return Response::coded(401, "session_expired", "Authentication required");
+        }
+        let user = req.user.as_deref().unwrap_or("-");
+        match (req.method.as_str(), path) {
             ("GET", "/api/status") => return Response::json(self.status()),
             ("GET", "/api/targets") => return Response::json(self.targets_json()),
             ("POST", "/api/scan") => {
@@ -778,10 +903,35 @@ impl App {
                     Err((code, msg)) => Response::error(code, &msg),
                 };
             }
+            ("GET", "/api/scans") => return Response::json(self.scans_json()),
             ("POST", "/api/open") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let Some(target) = body["target"].as_str() else { return Response::error(400, "Missing target") };
-                return match self.open_saved(target) {
+                let finished_ms = match &body["finished_ms"] {
+                    Value::Null => None,
+                    v => match v.as_u64() { Some(ms) => Some(ms), None => return Response::error(400, "Bad finished_ms") },
+                };
+                return match self.open_saved(target, finished_ms) {
+                    Ok(()) => Response::json(json!({ "ok": true })),
+                    Err((code, msg)) => Response::error(code, &msg),
+                };
+            }
+            ("POST", "/api/pin") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let (Some(target), Some(ms), Some(pinned)) =
+                    (body["target"].as_str(), body["finished_ms"].as_u64(), body["pinned"].as_bool())
+                else { return Response::error(400, "Missing target, finished_ms or pinned") };
+                return match self.pin_saved(target, ms, pinned) {
+                    Ok(()) => Response::json(json!({ "ok": true })),
+                    Err((code, msg)) => Response::error(code, &msg),
+                };
+            }
+            ("POST", "/api/scan-remove") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let (Some(target), Some(ms)) = (body["target"].as_str(), body["finished_ms"].as_u64()) else {
+                    return Response::error(400, "Missing target or finished_ms")
+                };
+                return match self.remove_saved(target, ms) {
                     Ok(()) => Response::json(json!({ "ok": true })),
                     Err((code, msg)) => Response::error(code, &msg),
                 };
@@ -796,12 +946,12 @@ impl App {
             }
             ("POST", "/api/delete-enable") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                return match self.delete_enable(&body) {
+                return match self.delete_enable(user, &body) {
                     Ok(v) => Response::json(v),
                     Err((code, msg)) => Response::error(code, &msg),
                 };
             }
-            ("POST", "/api/delete-disable") => return Response::json(self.delete_disable()),
+            ("POST", "/api/delete-disable") => return Response::json(self.delete_disable(user)),
             ("POST", "/api/delete") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let (Some(scan), Some(node)) = (body["scan"].as_str(), body["node"].as_u64()) else {
@@ -810,7 +960,7 @@ impl App {
                 let Ok(id) = u32::try_from(node) else { return Response::error(400, "Unknown item.") };
                 let text_of = |k: &str| body[k].as_str().unwrap_or("").to_string();
                 let (token, confirm_path, password) = (text_of("token"), text_of("confirm_path"), text_of("password"));
-                let request = DeleteReq { scan, id, token: &token, confirm_path: &confirm_path, password: &password,
+                let request = DeleteReq { user, scan, id, token: &token, confirm_path: &confirm_path, password: &password,
                                           recycle: body["recycle"].as_bool().unwrap_or(false) };
                 return match self.delete(&request) {
                     Ok(v) => Response::json(v),
@@ -896,7 +1046,7 @@ impl App {
                     other: if req.q_flag("other") && !full { ix.other_space() } else { 0 },
                 };
                 let cells = layout::layout(ix, root, w, h, opts);
-                Response { status: 200, content_type: "application/octet-stream", body: layout::encode(&cells, w, h) }
+                Response { status: 200, content_type: "application/octet-stream", body: layout::encode(&cells, w, h), headers: Vec::new() }
             }
             "/api/stats" => {
                 let Some(root) = node_param("root") else { return Response::error(400, "Bad root") };
@@ -928,14 +1078,18 @@ mod tests {
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
+    /// A request from a browser that is logged in as "alice".
+    fn request(method: &str, path: &str, query: HashMap<String, String>, body: Vec<u8>) -> Request {
+        Request { method: method.into(), path: path.into(), query, body, cookie: String::new(), https: false,
+                  user: Some("alice".into()) }
+    }
+
     fn get(app: &Arc<App>, path: &str, query: &[(&str, &str)]) -> Response {
-        app.handle(Request { method: "GET".into(), path: path.into(),
-            query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: vec![] })
+        app.handle(request("GET", path, query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), vec![]))
     }
 
     fn post(app: &Arc<App>, path: &str, body: Value) -> Response {
-        app.handle(Request { method: "POST".into(), path: path.into(), query: HashMap::new(),
-                             body: body.to_string().into_bytes() })
+        app.handle(request("POST", path, HashMap::new(), body.to_string().into_bytes()))
     }
 
     fn body(r: &Response) -> Value { serde_json::from_slice(&r.body).unwrap() }
@@ -955,7 +1109,7 @@ mod tests {
         std::fs::create_dir_all(root.join("b")).unwrap();
         std::fs::hard_link(root.join("a/f.bin"), root.join("b/f.bin")).unwrap();
         let store = fixture("api-links-store");
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store), None);
+        let app = App::new(Platform { synology: None }, Store::Dir(store), None);
         assert_eq!(post(&app, "/api/scan", json!({ "target": format!("path:{}", root.display()) })).status, 200);
         wait_ready(&app);
         let root_node = body(&get(&app, "/api/node", &[("id", "0")]));
@@ -988,7 +1142,7 @@ mod tests {
         write(&root.join("films/line\nbreak.mkv"), 20_000);
         write(&root.join("pic.jpg"), 3_000);
         let store = fixture("api-store");
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store.clone()), None);
+        let app = App::new(Platform { synology: None }, Store::Dir(store.clone()), None);
         assert_eq!(get(&app, "/api/children", &[("node", "0")]).status, 409);
         let target = format!("path:{}", root.display());
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 200);
@@ -1038,13 +1192,74 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(st["scan"]["from_disk"], false);
-        let again = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Dir(store), None);
+        let again = App::new(Platform { synology: None }, Store::Dir(store), None);
         let st2 = body(&get(&again, "/api/status", &[]));
         assert_eq!(st2["state"], "ready");
         assert_eq!(st2["scan"]["from_disk"], true);
         assert_eq!(st2["scan"]["id"], st["scan"]["id"]);
         assert_eq!(st2["scan"]["target"], target);
         assert_eq!(body(&get(&again, "/api/search", &[("q", "quoted")]))["total"], 1);
+    }
+
+    #[test]
+    fn saved_scans_are_listed_pinned_opened_and_removed() {
+        let root = fixture("api-scans");
+        write(&root.join("a.bin"), 1_000);
+        let store = fixture("api-scans-store");
+        let app = App::new(Platform { synology: None }, Store::Dir(store.clone()), None);
+        let target = format!("path:{}", root.display());
+        assert_eq!(body(&get(&app, "/api/scans", &[])), json!({ "keep": 30, "total_bytes": 0, "scans": [] }));
+        assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 200);
+        wait_ready(&app);
+        let first = body(&get(&app, "/api/status", &[]))["scan"].clone();
+        assert_eq!((&first["pinned"], &first["system"]), (&json!(false), &json!(false)));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(post(&app, "/api/scan", json!({ "target": target, "system": true })).status, 200);
+        wait_ready(&app);
+        let second = body(&get(&app, "/api/status", &[]))["scan"].clone();
+        assert_eq!(second["system"], true);
+
+        let list = body(&get(&app, "/api/scans", &[]));
+        let scans = list["scans"].as_array().unwrap();
+        assert_eq!(scans.len(), 2);
+        assert_eq!(scans[0]["finished_ms"].as_u64().unwrap().to_string(), second["id"].as_str().unwrap());
+        assert_eq!(scans[1]["finished_ms"].as_u64().unwrap().to_string(), first["id"].as_str().unwrap());
+        assert_eq!((&scans[0]["current"], &scans[1]["current"]), (&json!(true), &json!(false)));
+        assert_eq!((&scans[0]["system"], &scans[1]["system"], &scans[0]["pinned"]), (&json!(true), &json!(false), &json!(false)));
+        assert_eq!((scans[0]["target"].as_str().unwrap(), scans[0]["finished"].as_u64().unwrap()), (target.as_str(), scans[0]["finished_ms"].as_u64().unwrap() / 1000));
+        assert_eq!((scans[0]["files"].as_u64().unwrap(), scans[0]["label"].as_str().is_some()), (1, true));
+        let bytes = scans[0]["bytes"].as_u64().unwrap() + scans[1]["bytes"].as_u64().unwrap();
+        assert!(bytes > 0);
+        assert_eq!((list["keep"].as_u64().unwrap(), list["total_bytes"].as_u64().unwrap()), (30, bytes));
+
+        // pin the older scan, then the open one
+        let (old_ms, new_ms) = (scans[1]["finished_ms"].as_u64().unwrap(), scans[0]["finished_ms"].as_u64().unwrap());
+        assert_eq!(post(&app, "/api/pin", json!({ "target": target, "finished_ms": 5, "pinned": true })).status, 404);
+        assert_eq!(post(&app, "/api/pin", json!({ "target": target, "finished_ms": old_ms })).status, 400);
+        assert_eq!(post(&app, "/api/pin", json!({ "target": target, "finished_ms": old_ms, "pinned": true })).status, 200);
+        assert_eq!(body(&get(&app, "/api/scans", &[]))["scans"][1]["pinned"], true);
+        assert_eq!(body(&get(&app, "/api/status", &[]))["scan"]["pinned"], false);
+        assert_eq!(post(&app, "/api/pin", json!({ "target": target, "finished_ms": new_ms, "pinned": true })).status, 200);
+        assert_eq!(body(&get(&app, "/api/status", &[]))["scan"]["pinned"], true);
+
+        // open the older one (404 for a time nothing was saved at), then the newest again
+        assert_eq!(post(&app, "/api/open", json!({ "target": target, "finished_ms": 5 })).status, 404);
+        assert_eq!(post(&app, "/api/open", json!({ "target": target, "finished_ms": "x" })).status, 400);
+        assert_eq!(post(&app, "/api/open", json!({ "target": target, "finished_ms": old_ms })).status, 200);
+        let st = body(&get(&app, "/api/status", &[]));
+        assert_eq!((&st["scan"]["id"], &st["scan"]["from_disk"], &st["scan"]["system"], &st["scan"]["pinned"]),
+                   (&json!(old_ms.to_string()), &json!(true), &json!(false), &json!(true)));
+        assert_eq!(body(&get(&app, "/api/scans", &[]))["scans"][1]["current"], true);
+        assert_eq!(post(&app, "/api/open", json!({ "target": target })).status, 200);
+        let st = body(&get(&app, "/api/status", &[]));
+        assert_eq!((&st["scan"]["id"], &st["scan"]["system"]), (&json!(new_ms.to_string()), &json!(true)));
+
+        // remove one scan: the file goes, the other stays
+        assert_eq!(post(&app, "/api/scan-remove", json!({ "target": target, "finished_ms": old_ms })).status, 200);
+        assert_eq!(post(&app, "/api/scan-remove", json!({ "target": target, "finished_ms": old_ms })).status, 404);
+        assert_eq!(post(&app, "/api/scan-remove", json!({ "target": target })).status, 400);
+        assert_eq!(body(&get(&app, "/api/scans", &[]))["scans"].as_array().unwrap().len(), 1);
+        assert_eq!(post(&app, "/api/open", json!({ "target": target, "finished_ms": old_ms })).status, 404);
     }
 
     #[test]
@@ -1064,7 +1279,7 @@ mod tests {
     fn second_scan_while_running_is_refused_and_bad_target_rejected() {
         let root = fixture("busy");
         write(&root.join("f"), 1);
-        let app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), synology: None }, Store::Off, None);
+        let app = App::new(Platform { synology: None }, Store::Off, None);
         app.job.lock().unwrap().running = true;
         let target = format!("path:{}", String::from_utf8_lossy(root.as_os_str().as_bytes()));
         assert_eq!(post(&app, "/api/scan", json!({ "target": target })).status, 409);
@@ -1110,6 +1325,10 @@ mod tests {
 
     const USB1: &str = "/volumeUSB1/usbshare1-1";
     const PASSWORD: &str = "s3cret pw";
+
+    fn local_auth() -> Option<Arc<Auth>> {
+        Some(Arc::new(Auth::local(Some("alice".into()), Some(PASSWORD.into()), Duration::from_secs(3600)).unwrap()))
+    }
 
     struct Srv {
         app: Arc<App>,
@@ -1177,9 +1396,8 @@ mod tests {
              5 0 0:5 / {h}/volumeSATA1/satashare1-1 rw - ext4 /dev/sata1p1 rw\n")).unwrap();
         let roots = ["volumeUSB1/usbshare1-1", "volumeUSB2/usbshare2-1", "volumeUSB3/usbshare3-1"]
             .iter().map(|r| host.join(r).as_os_str().as_bytes().to_vec()).collect();
-        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
-                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table, delete_roots: roots }) };
-        let auth = Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new);
+        let platform = Platform { synology: Some(crate::platform::Synology { host_root: host, mountinfo: table, delete_roots: roots }) };
+        let auth = local_auth();
         let store = root.join("data");
         std::fs::create_dir_all(&store).unwrap();
         let mut app = App::new(platform, Store::Dir(store), auth);
@@ -1234,10 +1452,9 @@ mod tests {
         write(&root.join("host/volumeUSB1/usbshare1-1/f"), 1);
         let table = root.join("mountinfo");
         std::fs::write(&table, "").unwrap();
-        let syn = |roots: Vec<Vec<u8>>| Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
-            synology: Some(crate::platform::Synology { host_root: root.join("host"), mountinfo: table.clone(), delete_roots: roots }) };
+        let syn = |roots: Vec<Vec<u8>>| Platform { synology: Some(crate::platform::Synology { host_root: root.join("host"), mountinfo: table.clone(), delete_roots: roots }) };
         let enable = json!({ "password": PASSWORD, "understood": true, "drive": USB1 });
-        let auth = || Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new);
+        let auth = || local_auth();
         // no folders: not set up
         let app = App::new(syn(vec![]), Store::Off, auth());
         let st = body(&get(&app, "/api/status", &[]));
@@ -1501,10 +1718,9 @@ mod tests {
         // no data folder at all: same
         let none = server("del-nodata", record_only);
         let app = {
-            let mut app = App::new(Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
-                synology: Some(crate::platform::Synology { host_root: none.root.join("host"), mountinfo: none.root.join("mountinfo"),
+            let mut app = App::new(Platform { synology: Some(crate::platform::Synology { host_root: none.root.join("host"), mountinfo: none.root.join("mountinfo"),
                     delete_roots: vec![none.host("volumeUSB1/usbshare1-1").as_os_str().as_bytes().to_vec()] }) },
-                Store::Off, Auth::new(Some("alice".into()), Some(PASSWORD.into())).unwrap().map(Arc::new));
+                Store::Off, local_auth());
             Arc::get_mut(&mut app).unwrap().remover = record_only;
             app
         };
@@ -1571,8 +1787,7 @@ mod tests {
         let usb = format!("2 0 0:2 / {h}/volumeUSB1/usbshare1-1 rw - ext4 /dev/usb1p1 rw\n");
         let table = root.join("mountinfo");
         std::fs::write(&table, format!("{volume}{usb}")).unwrap();
-        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(),
-                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table.clone(), delete_roots: vec![] }) };
+        let platform = Platform { synology: Some(crate::platform::Synology { host_root: host, mountinfo: table.clone(), delete_roots: vec![] }) };
         let app = App::new(platform, Store::Dir(fixture("api-nas-store")), None);
         let targets = |app: &Arc<App>| body(&get(app, "/api/targets", &[]))["targets"].as_array().unwrap().clone();
         let find = |t: &[Value], id: &str| t.iter().find(|x| x["id"] == id).cloned();
@@ -1589,6 +1804,8 @@ mod tests {
         assert_eq!(find(&t, ext).unwrap()["present"], true);
         assert!(find(&t, ext).unwrap()["saved"].is_null());
         scan(ext);
+        std::thread::sleep(Duration::from_millis(20));
+        scan(ext);
         scan("vol:volume1");
         assert_eq!(body(&get(&app, "/api/status", &[]))["scan"]["target"], "vol:volume1");
 
@@ -1598,6 +1815,8 @@ mod tests {
         let gone = find(&t, ext).unwrap();
         assert_eq!((&gone["present"], gone["detail"].as_str().unwrap()), (&json!(false), "not connected"));
         assert_eq!(gone["saved"]["files"], 1);
+        assert_eq!((&gone["saved"]["system"], &gone["saved"]["pinned"], &gone["saved_count"]), (&json!(false), &json!(false), &json!(2)));
+        assert_eq!(find(&t, "vol:volume1").unwrap()["saved_count"], 1);
         assert!(gone["total"].as_u64().unwrap() > 0);
         assert_eq!(find(&t, "vol:volume1").unwrap()["saved"]["files"], 1);
         let order: Vec<&str> = t.iter().map(|x| x["group"].as_str().unwrap()).collect();
@@ -1619,8 +1838,114 @@ mod tests {
         assert_eq!(post(&app, "/api/open", json!({ "target": ext })).status, 200);
         assert_eq!(post(&app, "/api/forget", json!({ "target": ext })).status, 200);
         assert!(find(&targets(&app), ext).is_none());
+        assert!(body(&get(&app, "/api/scans", &[]))["scans"].as_array().unwrap().iter().all(|s| s["target"] != ext), "all its scans are gone");
         assert_eq!(post(&app, "/api/open", json!({ "target": ext })).status, 404);
         assert_eq!(body(&get(&app, "/api/status", &[]))["state"], "idle", "the forgotten drive's scan was on screen");
         assert_eq!(post(&app, "/api/open", json!({ "target": "vol:volume1" })).status, 200);
+    }
+
+    fn anonymous(app: &Arc<App>, method: &str, path: &str, body: Value) -> Response {
+        let mut r = request(method, path, HashMap::new(), body.to_string().into_bytes());
+        r.user = None;
+        app.handle(r)
+    }
+
+    fn bare_app(auth: Option<Arc<Auth>>) -> Arc<App> {
+        App::new(Platform { synology: None }, Store::Off, auth)
+    }
+
+    fn set_cookie(r: &Response) -> String {
+        r.headers.iter().find(|(k, _)| *k == "Set-Cookie").map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn only_the_page_and_the_login_routes_work_without_a_session() {
+        let app = bare_app(local_auth());
+        for page in ["/", "/index.html", "/app.js", "/i18n.js", "/treemap.js", "/outline.js", "/style.css"] {
+            assert_eq!(anonymous(&app, "GET", page, json!(null)).status, 200, "{page}");
+        }
+        assert_eq!(anonymous(&app, "GET", "/api/ping", json!(null)).status, 200);
+        let s = body(&anonymous(&app, "GET", "/api/session", json!(null)));
+        assert_eq!((&s["mode"], &s["logged_in"], &s["user"]), (&json!("local"), &json!(false), &json!(null)));
+        // Everything else answers 401 with JSON and a code, and never asks the browser to log in by itself.
+        for (m, path) in [("GET", "/api/status"), ("GET", "/api/targets"), ("GET", "/api/children"), ("GET", "/api/delete-check"),
+                          ("POST", "/api/scan"), ("POST", "/api/delete"), ("POST", "/api/delete-enable"), ("POST", "/api/delete-disable"),
+                          ("POST", "/api/unload"), ("GET", "/api/nonsense")] {
+            let r = anonymous(&app, m, path, json!({}));
+            assert_eq!(r.status, 401, "{m} {path}");
+            assert_eq!(body(&r)["code"], "session_expired");
+            assert!(r.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("www-authenticate")));
+        }
+        // Logged in, the same routes answer.
+        assert_eq!(get(&app, "/api/status", &[]).status, 200);
+    }
+
+    #[test]
+    fn logging_in_sets_the_cookie_and_logging_out_ends_the_session() {
+        let auth = local_auth().unwrap();
+        let app = bare_app(Some(auth.clone()));
+        let login = |user: &str, pw: &str, https: bool| {
+            let mut r = request("POST", "/api/login", HashMap::new(), json!({ "user": user, "password": pw }).to_string().into_bytes());
+            (r.user, r.https) = (None, https);
+            app.handle(r)
+        };
+        let bad = login("alice", "wrong", false);
+        assert_eq!((bad.status, body(&bad)["code"].as_str()), (401, Some("bad_login")));
+        assert_eq!(set_cookie(&bad), "");
+
+        let ok = login(" alice ", PASSWORD, false);
+        assert_eq!((ok.status, body(&ok)["user"].as_str()), (200, Some("alice")));
+        let cookie = set_cookie(&ok);
+        assert!(cookie.starts_with("ix_session=") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
+                && cookie.contains("; Path=/") && !cookie.contains("Secure"), "{cookie}");
+        assert!(set_cookie(&login("alice", PASSWORD, true)).ends_with("; Secure"));
+        assert!(!String::from_utf8_lossy(&ok.body).contains(PASSWORD));
+
+        let token = cookie.trim_start_matches("ix_session=").split(';').next().unwrap().to_string();
+        assert_eq!(auth.session(&token).as_deref(), Some("alice"));
+        let mut who = request("GET", "/api/session", HashMap::new(), vec![]);
+        who.user = auth.session(&token);
+        assert_eq!(body(&app.handle(who))["user"], "alice");
+
+        let mut out = request("POST", "/api/logout", HashMap::new(), vec![]);
+        (out.cookie, out.user) = (format!("a=b; ix_session={token}"), None);
+        let r = app.handle(out);
+        assert_eq!(r.status, 200);
+        assert!(set_cookie(&r).starts_with("ix_session=;") && set_cookie(&r).contains("Max-Age=0"));
+        assert_eq!(auth.session(&token), None);
+    }
+
+    #[test]
+    fn repeated_wrong_passwords_lock_the_name() {
+        let app = bare_app(local_auth());
+        let wrong = || anonymous(&app, "POST", "/api/login", json!({ "user": "alice", "password": "nope" }));
+        for _ in 0..5 { assert_eq!(wrong().status, 401); }
+        let r = wrong();
+        assert_eq!((r.status, body(&r)["code"].as_str()), (429, Some("locked")));
+        assert_eq!(anonymous(&app, "POST", "/api/login", json!({ "user": "alice", "password": PASSWORD })).status, 429);
+    }
+
+    #[test]
+    fn without_a_login_everything_is_open() {
+        let app = bare_app(None);
+        let s = body(&anonymous(&app, "GET", "/api/session", json!(null)));
+        assert_eq!((&s["mode"], &s["logged_in"]), (&json!("off"), &json!(true)));
+        assert_eq!(anonymous(&app, "GET", "/api/status", json!(null)).status, 200);
+        assert_eq!(anonymous(&app, "POST", "/api/login", json!({})).status, 404);
+        assert_eq!(anonymous(&app, "POST", "/api/logout", json!({})).status, 200);
+    }
+
+    #[test]
+    fn the_session_page_names_dsm_and_the_group() {
+        let f = crate::dsm::tests::fake_dsm(crate::dsm::tests::Script::default());
+        let dsm = crate::dsm::tests::dsm_for(&f, "administrators");
+        let app = bare_app(Some(Arc::new(Auth::with_dsm(dsm, Duration::from_secs(3600)))));
+        let s = body(&anonymous(&app, "GET", "/api/session", json!(null)));
+        assert_eq!((&s["mode"], &s["group"]), (&json!("dsm"), &json!("administrators")));
+        assert_eq!(s["dsm_host"], f.url.trim_start_matches("https://"));
+        let r = anonymous(&app, "POST", "/api/login", json!({ "user": "otp", "password": "right pw&x" }));
+        assert_eq!((r.status, body(&r)["code"].as_str()), (401, Some("otp_required")));
+        let r = anonymous(&app, "POST", "/api/login", json!({ "user": "otp", "password": "right pw&x", "otp": "123456" }));
+        assert_eq!(r.status, 200);
     }
 }

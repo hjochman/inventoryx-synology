@@ -10,15 +10,44 @@
 </head>
 <body>
 
+<section id="login" class="view" hidden>
+  <div class="login-box">
+    <header class="start-head">
+      <h1>InventoryX</h1>
+      <button class="btn small lang-btn"></button>
+    </header>
+    <p id="login-info" class="login-info"></p>
+    <p id="login-http" class="del-warn" data-i18n="login.http" hidden>This page is not encrypted: the password travels in plain text. Reach it over HTTPS (DSM reverse proxy).</p>
+    <form id="login-form">
+      <label for="login-user" data-i18n="login.user">User</label>
+      <input id="login-user" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
+      <label for="login-password" data-i18n="login.password">Password</label>
+      <input id="login-password" type="password" autocomplete="current-password">
+      <div id="login-otp-row" hidden>
+        <label for="login-otp" data-i18n="login.otp">Two-step verification code</label>
+        <input id="login-otp" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+      </div>
+      <p id="login-error" class="error" hidden></p>
+      <button id="login-go" class="btn" type="submit" data-i18n="login.go">Log in</button>
+    </form>
+  </div>
+</section>
+
 <section id="start" class="view" hidden>
   <div class="start-inner">
     <header class="start-head">
       <h1>InventoryX</h1>
       <p data-i18n="start.sub">See what is using your disk space.</p>
       <button id="back-to-scan" class="btn" data-i18n="start.back" hidden>Back to current scan</button>
+      <span class="user-box" hidden><span class="user-name dim"></span> <button class="btn small logout-btn" data-i18n="login.logout">Log out</button></span>
       <button class="btn small lang-btn"></button>
     </header>
     <div id="targets"></div>
+    <details id="scans-box" class="scans" hidden>
+      <summary><strong data-i18n="scans.title">Saved scans</strong> <span id="scans-count" class="dim"></span></summary>
+      <p id="scans-note" class="dim"></p>
+      <div id="scans-list" class="scans-list"></div>
+    </details>
     <label class="system-toggle" data-i18n-title="start.system.tip">
       <input id="show-system" type="checkbox"> <span data-i18n="start.system">Include Synology system folders (@eaDir, #snapshot, @sharesnap)</span>
     </label>
@@ -58,20 +87,22 @@
     <button id="tb-parent" class="btn" data-i18n="tb.parent" data-i18n-title="tb.parent.tip">Select Parent</button>
     <span class="sep"></span>
     <button id="tb-refresh" class="btn" data-i18n="tb.refresh" data-i18n-title="tb.refresh.tip">Refresh</button>
+    <button id="tb-pin" class="btn" disabled>Keep scan</button>
     <button id="tb-copy" class="btn" data-i18n="tb.copy" data-i18n-title="tb.copy.tip">Copy Path</button>
     <button id="tb-delete-enable" class="btn danger" data-i18n="tb.deleteEnable" data-i18n-title="tb.deleteEnable.tip" hidden>Enable deleting…</button>
     <button id="tb-delete" class="btn danger" data-i18n="tb.delete" data-i18n-title="tb.delete.tip" hidden>Delete…</button>
     <span class="sep"></span>
     <label class="check" data-i18n-title="tb.physical.tip"><input id="opt-physical" type="checkbox"> <span data-i18n="tb.physical">Size on disk</span></label>
     <label class="check" data-i18n-title="tb.links.tip"><input id="opt-links" type="checkbox"> <span data-i18n="tb.links">Count every hard link</span></label>
-    <label class="check"><input id="opt-free" type="checkbox"> <span data-i18n="tb.free">Free space</span></label>
-    <label class="check"><input id="opt-other" type="checkbox"> <span data-i18n="tb.other">Other space</span></label>
+    <label class="check" data-i18n-title="tb.free.tip"><input id="opt-free" type="checkbox"> <span data-i18n="tb.free">Free space</span></label>
+    <label class="check" data-i18n-title="tb.other.tip"><input id="opt-other" type="checkbox"> <span data-i18n="tb.other">Other space</span></label>
     <span class="grow"></span>
     <div class="search">
       <input id="search" type="search" data-i18n-ph="tb.search" autocomplete="off" spellcheck="false">
       <div id="search-results" class="search-results" hidden></div>
     </div>
     <button id="tb-inspector" class="btn" data-i18n="tb.inspector" data-i18n-title="tb.inspector.tip">Inspector</button>
+    <span class="user-box" hidden><span class="user-name dim"></span> <button class="btn small logout-btn" data-i18n="login.logout">Log out</button></span>
     <button class="btn small lang-btn"></button>
   </header>
   <div id="del-banner" class="del-banner" hidden>

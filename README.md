@@ -35,7 +35,7 @@ Ausgangsprojekt und Dank:
 - **Nur lesend** als Standard. Löschen ist aus (**ungetestet**, siehe Warnung oben) und braucht Konfiguration, Passwort, Bestätigung und die Eingabe des vollständigen Pfads.
 - **Synology-Ordner** wie `@eaDir` und `#snapshot` sind ausgeblendet, `#recycle` wird mitgezählt.
 - **Deutsch und Englisch** in der Oberfläche.
-- **Anmeldung** (Basic Auth) ist optional. Vorgabe ist **aus**, das genügt für den Betrieb im eigenen Netz mit nur lesend eingehängten Laufwerken. Wer die Seite über den DSM-Reverse-Proxy mit HTTPS erreichbar macht, schaltet sie ein. Mit Löschen ist sie Pflicht.
+- **Anmeldung** mit Dialog und Sitzungs-Cookie. Vorgabe ist die Anmeldung mit den **DSM-Konten**: Die Synology prüft Benutzer und Passwort, hinein darf, wer in einer DSM-Gruppe ist (Vorgabe `administrators`). Ohne Anmeldung (`IX_AUTH=off`) geht es nur mit nur lesend eingehängten Laufwerken im eigenen Netz. Mit Löschen ist die Anmeldung Pflicht.
 
 Was das Ausgangsprojekt schon kann und hier erhalten bleibt:
 
@@ -51,25 +51,40 @@ Ein Projekt im Container Manager baut das Image direkt auf der NAS aus diesem Re
 
 ### Konfiguration (`.env`)
 
-Die Datei `.env` liegt neben `docker-compose.yml` auf der NAS und gehört **nicht** ins Repository. Die Vorlage ist [`.env.example`](.env.example). Mit der Vorlage läuft der Server **ohne Anmeldung**.
+Die Datei `.env` liegt neben `docker-compose.yml` auf der NAS und gehört **nicht** ins Repository. Die Vorlage ist [`.env.example`](.env.example). Mit der Vorlage meldet sich der Server **bei der Synology** an (siehe „Anmeldung“).
 
 | Variable | Bedeutung | Vorgabe |
 | --- | --- | --- |
-| `IX_AUTH` | `off`: keine Anmeldung. `on`: Anmeldung verlangen. Leer: aus, solange kein `IX_USER` gesetzt ist, sonst an. **`off` geht nur, solange alles nur lesend eingehängt ist**: mit `IX_DELETE_ROOTS` startet der Server dann nicht. | `off` (in der Vorlage) |
-| `IX_USER`, `IX_PASSWORD` | Anmeldung (HTTP Basic Auth). Nur beide zusammen. | nicht gesetzt |
+| `IX_AUTH` | `dsm`: Konten der NAS. `local`: ein Benutzer aus `IX_USER`/`IX_PASSWORD`. `off`: keine Anmeldung. `on` gilt als `local`. Leer: `local`, wenn `IX_USER` oder `IX_PASSWORD` gesetzt ist, sonst `dsm`. **`off` geht nur, solange alles nur lesend eingehängt ist**: mit `IX_DELETE_ROOTS` startet der Server dann nicht. | `dsm` |
+| `IX_DSM_URL` | Adresse der NAS aus dem Container, nur `https://`. | `https://host.docker.internal:5001` |
+| `IX_DSM_GROUP` | DSM-Gruppe, deren Mitglieder hinein dürfen. | `administrators` |
+| `IX_DSM_CERT_SHA256` | Fester SHA-256-Fingerabdruck des DSM-Zertifikats (64 Hex-Zeichen). Ohne ihn wird das Zertifikat beim ersten Mal gemerkt. | nicht gesetzt |
+| `IX_SESSION_HOURS` | Wie lange eine Anmeldung höchstens gilt (1 bis 720). Nach 2 Stunden ohne Zugriff endet sie früher. | `12` |
+| `IX_USER`, `IX_PASSWORD` (oder `IX_PASSWORD_FILE`) | Nur für `IX_AUTH=local`: ein Benutzer mit Passwort. | nicht gesetzt |
+| `IX_KEEP_SCANS` | Wie viele gespeicherte Scans pro Laufwerk behalten werden (Standard `30`, `0` = alle). Die ältesten werden einmal am Tag und nach jedem Scan gelöscht, ohne Neustart. Scans, die du mit „Scan behalten“ anheftest, bleiben immer |
 | `IX_ALLOWED_HOSTS` | Namen, unter denen die Seite erreichbar ist (ohne Port). Ist die Liste gesetzt, werden andere Host-Header mit „Bad request“ abgewiesen. Im Zweifel leer lassen oder auskommentieren. | leer |
 | `IX_DELETE_ROOTS` | **Ungetestet.** Ordner, in denen gelöscht werden darf. Erzwingt die Anmeldung. | leer (kein Löschen) |
 
-Ohne Anmeldung sieht jeder, der den Port erreicht, die Datei- und Ordnernamen deiner Laufwerke. Den Port deshalb nicht ins Internet weiterleiten. HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy); ohne HTTPS gehen Benutzername und Passwort im Klartext durchs Netz.
+Ohne Anmeldung sieht jeder, der den Port erreicht, die Datei- und Ordnernamen deiner Laufwerke. Den Port deshalb nicht ins Internet weiterleiten. HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy); ohne HTTPS gehen Benutzername und Passwort im Klartext durchs Netz. Die Anmeldeseite warnt davor, wenn sie über `http://` (außer `localhost`) geöffnet wird.
+
+### Anmeldung
+
+- Die Seite zeigt einen Anmeldedialog. Der Server prüft Benutzer und Passwort bei DSM (`SYNO.API.Auth`, Sitzung `InventoryX`) und fragt, ob das Konto in der Gruppe `IX_DSM_GROUP` ist. Danach gilt ein Sitzungs-Cookie (`HttpOnly`, `SameSite=Strict`, bei HTTPS `Secure`); das DSM-Passwort wird nicht gespeichert. Die Sitzungen liegen nur im Arbeitsspeicher: Ein Neustart des Containers meldet alle ab.
+- Konten mit **Bestätigung in zwei Schritten** werden nach dem Code gefragt.
+- Nach 5 Fehlversuchen je Benutzer innerhalb einer Minute (und 50 insgesamt) wird die Anmeldung kurz gesperrt.
+- **DSM-Firewall:** Der Container erreicht die NAS über `host.docker.internal` (steht in `docker-compose.yml`). Die DSM-Firewall und die automatische Blockierung müssen Anfragen aus dem Docker-Netz auf Port 5001 zulassen, sonst meldet die Seite „Synology nicht erreichbar“.
+- **Zertifikat:** DSM hat meist ein selbst signiertes Zertifikat. Der Server merkt sich beim ersten Anmelden den Fingerabdruck (Datei `dsm-cert.sha256` im Datenordner) und akzeptiert danach nur dieses Zertifikat. Hat die NAS ein neues Zertifikat, meldet die Seite „Zertifikat geändert“; dann die Datei löschen oder `IX_DSM_CERT_SHA256` setzen. Beim allerersten Mal wird nicht geprüft, ob wirklich die NAS antwortet (Trust on first use).
+- **Ungeprüft auf einer echten NAS:** welcher DSM-Aufruf die Gruppen liefert (drei Wege werden der Reihe nach probiert und im Log genannt) und wie DSM bei Zwei-Faktor-Konten antwortet. Siehe `PLAN-LOGIN.md`, Schritt L6.
+- Lokal entwickeln: `IX_AUTH=off cargo run -- serve` (eine NAS gibt es dort nicht).
 
 ### Änderungen an der `.env`: Neustart genügt
 
-Das Programm liest die `.env` bei **jedem Start selbst** (der Projektordner ist dafür nur lesend unter `/config` eingehängt). Nach einer Änderung also den Container **neu starten**, ein Neu-Erstellen ist nicht nötig. Das Protokoll nennt beim Start die gelesene Datei und die Namen der Einstellungen (nie die Werte). Fehlt die Datei, gelten die Vorgaben (keine Anmeldung, kein Löschen). Nur Änderungen an `docker-compose.yml` selbst (Volumes, Ports, Capabilities) brauchen „Neu erstellen“.
+Das Programm liest die `.env` bei **jedem Start selbst** (der Projektordner ist dafür nur lesend unter `/config` eingehängt). Nach einer Änderung also den Container **neu starten**, ein Neu-Erstellen ist nicht nötig. Das Protokoll nennt beim Start die gelesene Datei und die Namen der Einstellungen (nie die Werte). Fehlt die Datei, gelten die Vorgaben (Anmeldung per DSM, kein Löschen). Nur Änderungen an `docker-compose.yml` selbst (Volumes, Ports, Capabilities) brauchen „Neu erstellen“.
 
 ### Aktualisieren
 
 1. Neuen Stand auf die NAS bringen (per `git pull` auf der NAS oder per `rsync`, siehe unten).
-2. `.env` prüfen. Neue Einträge sind optional, die alten Werte gelten weiter: Steht dort noch `IX_USER`, bleibt die Anmeldung an. Soll sie aus sein, `IX_AUTH=off` ergänzen. Die neue `docker-compose.yml` hängt den Projektordner als `/config` ein; sie muss dafür neu erstellt werden (einmalig).
+2. `.env` prüfen. Neue Einträge sind optional, die alten Werte gelten weiter: Steht dort noch `IX_USER`, gilt `local` (ein Benutzer). Ohne `IX_AUTH` und ohne `IX_USER` gilt jetzt `dsm`: dann `extra_hosts` aus der neuen `docker-compose.yml` übernehmen und die DSM-Firewall prüfen (Abschnitt „Anmeldung“). Soll die Anmeldung aus sein, `IX_AUTH=off` setzen. Die neue `docker-compose.yml` hängt den Projektordner als `/config` ein; sie muss dafür neu erstellt werden (einmalig).
 3. Im Container Manager das Projekt neu erstellen (Aktion → Erstellen bzw. Neu erstellen), damit das Image neu gebaut wird.
 4. **Gespeicherte Scans in `data/`** aus älteren Ständen werden nicht mehr gelesen (neues Dateiformat) und müssen neu gescannt werden. Das ist kein Fehler.
 5. Der Index braucht etwa ein Drittel mehr Arbeitsspeicher als früher (64 statt 48 Byte je Datei oder Ordner). Bei sehr vielen Dateien den Speicher beobachten.
@@ -79,10 +94,10 @@ Das Programm liest die `.env` bei **jedem Start selbst** (der Projektordner ist 
 Nur für Mutige und nur an Testdaten. Ablauf, soweit im Code umgesetzt:
 
 1. Eigene Compose-Datei, in der **genau ein** Testordner ohne `:ro` eingehängt ist und der Container zusätzlich die Capabilities `DAC_OVERRIDE` und `FOWNER` hat.
-2. `IX_DELETE_ROOTS` auf den Pfad dieses Ordners im Container setzen und `IX_USER`/`IX_PASSWORD` eintragen (`IX_AUTH=off` entfernen).
-3. In der Oberfläche „Löschen aktivieren“: Passwort, Haken, Name des Laufwerks. Die Freigabe gilt 30 Minuten.
+2. `IX_DELETE_ROOTS` auf den Pfad dieses Ordners im Container setzen. Die Anmeldung muss an sein (`IX_AUTH=off` entfernen); gelöscht wird mit dem angemeldeten Konto.
+3. In der Oberfläche „Löschen aktivieren“: Passwort des angemeldeten Kontos (bei DSM das DSM-Passwort), Haken, Name des Laufwerks. Die Freigabe gilt 30 Minuten.
 4. Beim Löschen den vollständigen Pfad eintippen, bei ganzen Shares zusätzlich das Passwort. Optional nach `#recycle` verschieben.
-5. Jede Aktion steht in `/data/audit.log`. Kann das Log nicht geschrieben werden, wird nicht gelöscht.
+5. Jede Aktion steht mit dem Benutzer in `/data/audit.log`. Kann das Log nicht geschrieben werden, wird nicht gelöscht.
 
 Fehler und Erfahrungen bitte melden, bevor sich jemand darauf verlässt.
 
@@ -125,7 +140,7 @@ rustup default stable
 
 ```sh
 cargo test           # alle Tests
-cargo run -- serve   # lokaler Server auf http://127.0.0.1:7878
+IX_AUTH=off cargo run -- serve   # lokaler Server auf http://127.0.0.1:7878 (ohne Anmeldung)
 ```
 
 `cargo run -- serve` funktioniert auf jedem Unix-System und scannt dort beliebige Ordner. Der Synology-Modus (Laufwerksliste) schaltet sich nur mit `IX_HOST_ROOT` ein. Hinweise für die Arbeit am Code, auch für KI-Agenten, stehen in [`agent.md`](agent.md).

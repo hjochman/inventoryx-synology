@@ -1,19 +1,27 @@
-// InventoryX — a minimal HTTP/1.1 server over a Unix socket or TCP.
-// One request per connection. On a Unix socket the Unraid web server is the only client.
-// On TCP (Synology container) every request needs the login, see `Access`.
+// InventoryX — a minimal HTTP/1.1 server over TCP.
+// One request per connection.
+// On TCP (Synology container) the login is a session cookie: the server only looks up who
+// the cookie belongs to (`Request::user`), the routes decide what needs it (api.rs).
 // GPL-3.0-or-later.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use crate::auth::{Auth, Verdict};
+use crate::auth::{self, Auth};
 
 pub struct Request {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// The `Cookie` header.
+    pub cookie: String,
+    /// The request came over HTTPS (the reverse proxy says so in X-Forwarded-Proto). Only for
+    /// the `Secure` flag of the cookie, never for a decision about access.
+    pub https: bool,
+    /// The user of a valid session cookie.
+    pub user: Option<String>,
 }
 
 impl Request {
@@ -26,15 +34,22 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// More header lines, such as `Set-Cookie`.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Response {
     pub fn json(v: serde_json::Value) -> Self {
-        Response { status: 200, content_type: "application/json", body: v.to_string().into_bytes() }
+        Response { status: 200, content_type: "application/json", body: v.to_string().into_bytes(), headers: Vec::new() }
     }
     pub fn error(status: u16, message: &str) -> Self {
         Response { status, content_type: "application/json",
-                   body: serde_json::json!({ "error": message }).to_string().into_bytes() }
+                   body: serde_json::json!({ "error": message }).to_string().into_bytes(), headers: Vec::new() }
+    }
+    /// An error with a stable `code` the page translates.
+    pub fn coded(status: u16, code: &str, message: &str) -> Self {
+        Response { status, content_type: "application/json",
+                   body: serde_json::json!({ "error": message, "code": code }).to_string().into_bytes(), headers: Vec::new() }
     }
 }
 
@@ -91,11 +106,12 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
         .map(|(_, v)| v.trim()).unwrap_or("")
 }
 
-/// Settings for a TCP listener. `auth`: the login, required for any non-loopback address.
+/// Settings for a TCP listener. `auth`: the login, required for any non-loopback address
+/// unless it is off on purpose.
 /// `hosts`: names the server may be reached by (IX_ALLOWED_HOSTS); without them the Host
 /// header is only checked when there is no login.
 pub struct Access {
-    /// Shared with the delete routes, which ask for the password again.
+    /// Shared with the routes, which log in, and with the delete routes, which ask for the password again.
     pub auth: Option<Arc<Auth>>,
     pub hosts: Option<Vec<String>>,
     /// The login was switched off on purpose (IX_AUTH=off): any address may be listened on.
@@ -122,7 +138,7 @@ impl Policy {
         list.iter().any(|h| h.eq_ignore_ascii_case(host_name(host)))
     }
 
-    /// Checks Host, login and (for POST) Origin on the request head, before the body is read.
+    /// Checks Host and (for POST) Origin on the request head, before the body is read.
     fn check(&self, head: &str, method: &str) -> Result<(), Response> {
         let host = header(head, "host");
         if !self.host_allowed(host) {
@@ -131,20 +147,6 @@ impl Policy {
                               host_name(host));
             crate::log::info(&msg);
             return Err(Response::error(400, &msg));
-        }
-        if let Some(auth) = &self.auth {
-            match auth.check(header(head, "authorization")) {
-                Verdict::Allowed => {}
-                Verdict::Denied => {
-                    // The first request of a browser has no login yet; only a wrong one is worth a line.
-                    if !header(head, "authorization").is_empty() { crate::log::info("login refused: wrong user or password"); }
-                    return Err(Response::error(401, "Authentication required"));
-                }
-                Verdict::Locked => {
-                    crate::log::info("login locked after repeated failures, request refused");
-                    return Err(Response::error(429, "Too many failed logins, try again later"));
-                }
-            }
         }
         // A browser sends Origin on every cross-site POST; it must be this site.
         // Other clients send none.
@@ -196,6 +198,7 @@ fn read_request_checked(stream: &mut impl Read, policy: Option<&Policy>) -> Resu
     let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| bad_request())?;
     let (method, target, len) = parse_head(head).ok_or_else(bad_request)?;
     if let Some(p) = policy { p.check(head, &method)?; }
+    let (cookie, https) = (header(head, "cookie"), header(head, "x-forwarded-proto").eq_ignore_ascii_case("https"));
     if len > MAX_BODY { return Err(bad_request()); }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < len {
@@ -205,7 +208,9 @@ fn read_request_checked(stream: &mut impl Read, policy: Option<&Policy>) -> Resu
     }
     body.truncate(len);
     let (path, query) = parse_target(&target);
-    Ok(Request { method, path, query, body })
+    let cookie = cookie.to_string();
+    let user = policy.and_then(|p| p.auth.as_ref()).zip(auth::cookie_token(&cookie)).and_then(|(a, t)| a.session(t));
+    Ok(Request { method, path, query, body, cookie, https, user })
 }
 
 fn handle<S: Read + Write>(mut stream: S, policy: Option<&Policy>, handler: &(dyn Fn(Request) -> Response + Send + Sync)) {
@@ -215,59 +220,45 @@ fn handle<S: Read + Write>(mut stream: S, policy: Option<&Policy>, handler: &(dy
     };
     let reason = match resp.status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
                                      404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
-                                     429 => "Too Many Requests", _ => "Error" };
-    let challenge = if resp.status == 401 { "WWW-Authenticate: Basic realm=\"InventoryX\", charset=\"UTF-8\"\r\n" } else { "" };
+                                     429 => "Too Many Requests", 500 => "Internal Server Error",
+                                     503 => "Service Unavailable", _ => "Error" };
+    // No WWW-Authenticate: the page has its own login, the browser must not ask by itself.
+    let extra: String = resp.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
-        resp.status, reason, resp.content_type, resp.body.len(), challenge);
+        resp.status, reason, resp.content_type, resp.body.len(), extra);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&resp.body);
     let _ = stream.flush();
 }
 
-pub enum Listen {
-    Unix(String),
-    Tcp(String),
-}
-
-pub fn serve(listen: Listen, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>, access: Access) -> std::io::Result<()> {
+pub fn serve(addr: String, handler: Arc<dyn Fn(Request) -> Response + Send + Sync>, access: Access) -> std::io::Result<()> {
     fn spawn<S: Read + Write + Send + 'static>(stream: S, policy: Option<Arc<Policy>>,
                                                handler: Arc<dyn Fn(Request) -> Response + Send + Sync>) {
         // Layout recurses once per folder level; give it room.
         let _ = std::thread::Builder::new().stack_size(32 * 1024 * 1024)
             .spawn(move || handle(stream, policy.as_deref(), handler.as_ref()));
     }
-    match listen {
-        Listen::Unix(path) => {
-            let l = std::os::unix::net::UnixListener::bind(&path)?;
-            // Only root (the Unraid web server) may connect.
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            for s in l.incoming().flatten() { spawn(s, None, handler.clone()); }
-        }
-        Listen::Tcp(addr) => {
-            let ip = addr.parse::<std::net::SocketAddr>().map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--listen needs an address such as 127.0.0.1:7878")
-            })?.ip();
-            // Without a login only this machine may connect.
-            if !ip.is_loopback() && access.auth.is_none() && !access.auth_off {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-                    "--listen on a non-loopback address needs IX_USER and IX_PASSWORD (or IX_PASSWORD_FILE), \
-                     or IX_AUTH=off for a read-only setup"));
-            }
-            // Without a login the Host header is only checked on loopback; with the login off on
-            // purpose the server is meant to be reached by its network name.
-            let host = match (access.hosts, access.auth.is_some() || access.auth_off) {
-                (Some(list), _) => HostCheck::List(list),
-                (None, true) => HostCheck::Off,
-                (None, false) => HostCheck::Local,
-            };
-            let policy = Arc::new(Policy { host, auth: access.auth });
-            let l = std::net::TcpListener::bind(&addr)?;
-            for s in l.incoming().flatten() { spawn(s, Some(policy.clone()), handler.clone()); }
-        }
+    let ip = addr.parse::<std::net::SocketAddr>().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "--listen needs an address such as 127.0.0.1:7878")
+    })?.ip();
+    // Without a login only this machine may connect.
+    if !ip.is_loopback() && access.auth.is_none() && !access.auth_off {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            "--listen on a non-loopback address needs the login (IX_AUTH=dsm or local), \
+             or IX_AUTH=off for a read-only setup"));
     }
+    // Without a login the Host header is only checked on loopback; with the login off on
+    // purpose the server is meant to be reached by its network name.
+    let host = match (access.hosts, access.auth.is_some() || access.auth_off) {
+        (Some(list), _) => HostCheck::List(list),
+        (None, true) => HostCheck::Off,
+        (None, false) => HostCheck::Local,
+    };
+    let policy = Arc::new(Policy { host, auth: access.auth });
+    let l = std::net::TcpListener::bind(&addr)?;
+    for s in l.incoming().flatten() { spawn(s, Some(policy.clone()), handler.clone()); }
     Ok(())
 }
 
@@ -307,11 +298,9 @@ mod tests {
     fn login_policy(hosts: Option<&[&str]>) -> Policy {
         Policy {
             host: match hosts { Some(l) => HostCheck::List(l.iter().map(|s| s.to_string()).collect()), None => HostCheck::Off },
-            auth: Auth::new(Some("alice".into()), Some("s3cret pw".into())).unwrap().map(Arc::new),
+            auth: Auth::local(Some("alice".into()), Some("s3cret pw".into()), std::time::Duration::from_secs(3600)).ok().map(Arc::new),
         }
     }
-
-    const LOGIN: &str = "Authorization: Basic YWxpY2U6czNjcmV0IHB3\r\n";
 
     #[test]
     fn local_server_without_login_checks_the_host() {
@@ -320,18 +309,39 @@ mod tests {
         assert_eq!(status("GET /api/status HTTP/1.1\r\nhost: localhost:7878\r\n\r\n", &local), Ok(()));
     }
 
+    fn user_of(raw: &str, policy: &Policy) -> Option<String> {
+        read_request_checked(&mut raw.as_bytes(), Some(policy)).ok().and_then(|r| r.user)
+    }
+
     #[test]
-    fn every_request_needs_the_login() {
+    fn the_session_cookie_names_the_user() {
         let p = login_policy(None);
-        assert_eq!(status("GET / HTTP/1.1\r\nHost: nas:5858\r\n\r\n", &p), Err(401));
-        assert_eq!(status("GET / HTTP/1.1\r\nHost: nas:5858\r\nAuthorization: Basic YWxpY2U6eA==\r\n\r\n", &p), Err(401));
-        assert_eq!(status(&format!("GET / HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}\r\n"), &p), Ok(()));
+        let token = p.auth.as_ref().unwrap().login("alice", "s3cret pw", None).unwrap();
+        let get = |cookie: &str| user_of(&format!("GET /api/status HTTP/1.1\r\nHost: nas:5858\r\n{cookie}\r\n"), &p);
+        assert_eq!(get(&format!("Cookie: other=1; ix_session={token}\r\n")).as_deref(), Some("alice"));
+        // No cookie, a wrong one, and a cookie of the same name sent as another header: nobody.
+        assert_eq!(get(""), None);
+        assert_eq!(get("Cookie: ix_session=0000\r\n"), None);
+        assert_eq!(get(&format!("X-Cookie: ix_session={token}\r\n")), None);
+        // Without a login there is no user.
+        let none = Policy { host: HostCheck::Off, auth: None };
+        assert_eq!(user_of(&format!("GET / HTTP/1.1\r\nHost: nas\r\nCookie: ix_session={token}\r\n\r\n"), &none), None);
+        // A request without a session is not refused here: the routes decide what needs one.
+        assert_eq!(status("GET /api/status HTTP/1.1\r\nHost: nas:5858\r\n\r\n", &p), Ok(()));
+    }
+
+    #[test]
+    fn knows_whether_the_proxy_used_https() {
+        let p = login_policy(None);
+        let https = |h: &str| read_request_checked(&mut format!("GET / HTTP/1.1\r\nHost: nas\r\n{h}\r\n").as_bytes(), Some(&p)).ok().unwrap().https;
+        assert!(https("X-Forwarded-Proto: https\r\n") && https("x-forwarded-proto: HTTPS\r\n"));
+        assert!(!https("") && !https("X-Forwarded-Proto: http\r\n"));
     }
 
     #[test]
     fn allowed_hosts_limit_the_host_header() {
         let p = login_policy(Some(&["nas.example", "192.168.1.5"]));
-        let get = |host: &str| status(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n{LOGIN}\r\n"), &p);
+        let get = |host: &str| status(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"), &p);
         assert_eq!(get("nas.example"), Ok(()));
         assert_eq!(get("NAS.example:5858"), Ok(()));
         assert_eq!(get("192.168.1.5:5858"), Ok(()));
@@ -343,26 +353,26 @@ mod tests {
     fn post_from_another_origin_is_refused() {
         let p = login_policy(None);
         let post = |origin: &str| status(
-            &format!("POST /api/scan HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}{origin}Content-Length: 0\r\n\r\n"), &p);
+            &format!("POST /api/scan HTTP/1.1\r\nHost: nas:5858\r\n{origin}Content-Length: 0\r\n\r\n"), &p);
         assert_eq!(post(""), Ok(()));
         assert_eq!(post("Origin: http://nas:5858\r\n"), Ok(()));
         assert_eq!(post("Origin: http://evil.example\r\n"), Err(403));
         assert_eq!(post("Origin: null\r\n"), Err(403));
         // Behind a reverse proxy the Host header may be rewritten; the listed public name still passes.
         let proxied = login_policy(Some(&["nas.example", "10.0.0.2"]));
-        let raw = format!("POST /api/scan HTTP/1.1\r\nHost: 10.0.0.2:7878\r\n{LOGIN}Origin: https://nas.example\r\n\r\n");
-        assert_eq!(status(&raw, &proxied), Ok(()));
+        let raw = "POST /api/scan HTTP/1.1\r\nHost: 10.0.0.2:7878\r\nOrigin: https://nas.example\r\n\r\n";
+        assert_eq!(status(raw, &proxied), Ok(()));
         // A GET with a foreign Origin is not a state change.
-        let get = format!("GET / HTTP/1.1\r\nHost: nas:5858\r\n{LOGIN}Origin: http://evil.example\r\n\r\n");
-        assert_eq!(status(&get, &p), Ok(()));
+        let get = "GET / HTTP/1.1\r\nHost: nas:5858\r\nOrigin: http://evil.example\r\n\r\n";
+        assert_eq!(status(get, &p), Ok(()));
     }
 
     #[test]
     fn refuses_a_network_listener_without_login() {
         let handler: Arc<dyn Fn(Request) -> Response + Send + Sync> = Arc::new(|_| Response::json(serde_json::json!({})));
-        let err = serve(Listen::Tcp("0.0.0.0:0".into()), handler.clone(), Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
-        assert!(err.to_string().contains("IX_USER"));
-        let err = serve(Listen::Tcp("nas:7878".into()), handler, Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
+        let err = serve("0.0.0.0:0".into(), handler.clone(), Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
+        assert!(err.to_string().contains("IX_AUTH"));
+        let err = serve("nas:7878".into(), handler, Access { auth: None, hosts: None, auth_off: false }).unwrap_err();
         assert!(err.to_string().contains("address"));
     }
 }

@@ -254,6 +254,8 @@ pub fn unescape(field: &[u8]) -> Vec<u8> {
 }
 
 /// Synology's own folders: thumbnails (`@eaDir`), snapshots (`#snapshot`, `@sharesnap`).
+/// Directly in the folder a scan starts at, every folder starting with `@` is hidden as well
+/// (`@appdata`, `@docker`, `@database` ... on a volume).
 /// `#recycle` is not listed here on purpose; the recycle bin holds real files and counts.
 const SYSTEM_DIRS: [&[u8]; 3] = [b"@eaDir", b"#snapshot", b"@sharesnap"];
 
@@ -317,7 +319,8 @@ fn read_dir(sh: &Shared, task: Task, local: &mut Vec<Task>, ext_cache: &mut Hash
         let name = os_name.as_bytes();
         if name.len() > u16::MAX as usize { continue; }
         let ft = md.file_type();
-        if sh.hide_system && ft.is_dir() && SYSTEM_DIRS.contains(&name) { continue; }
+        if sh.hide_system && ft.is_dir()
+            && (SYSTEM_DIRS.contains(&name) || (task.parent == NONE && name.starts_with(b"@"))) { continue; }
         let mut e = Entry {
             logical: 0, physical: 0, mtime: md.mtime().clamp(0, u32::MAX as i64) as u32,
             name_off: d.names.len() as u32, files: 0, subdir: NONE, link: NONE,
@@ -769,12 +772,6 @@ pub mod testutil {
         start(spec, Arc::new(KindTable::new()), Arc::new(Progress::default())).unwrap()
     }
 
-    /// Whether the temp directory tells `Media` from `media` (Linux does, macOS usually not).
-    pub fn case_sensitive_fs() -> bool {
-        let p = fixture("CaseProbe");
-        !p.parent().unwrap().join(p.file_name().unwrap().to_string_lossy().to_lowercase()).exists()
-    }
-
     pub fn find(ix: &Index, parent: u32, name: &[u8]) -> Option<u32> {
         ix.children(parent).find(|&c| ix.name(c) == name)
     }
@@ -1032,19 +1029,21 @@ mod tests {
         write(&root.join("@sharesnap/s.bin"), 1000);
         write(&root.join("#recycle/gone.bin"), 20);
         write(&root.join("@eaDir"), 5); // a plain file with that name is an ordinary file
+        write(&root.join("@appdata/app.bin"), 500); // `@` folders at the top are system folders
+        write(&root.join("docs/@mine/keep.bin"), 7); // deeper down they are the user's
         let spec = || ScanSpec { label: "t".into(), display_root: b"/".to_vec(),
             sources: vec![Source { label: "s".into(), path: root.as_os_str().as_bytes().to_vec() }] };
         let run = |hide| start_with(spec(), Arc::new(KindTable::new()), Arc::new(Progress::default()), hide).unwrap();
         let names = |ix: &Index| (0..ix.nodes.len() as u32).map(|n| ix.name(n).to_vec()).collect::<Vec<_>>();
         let all = names(&run(false));
-        for n in [&b"@eaDir"[..], b"#snapshot", b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin"] {
+        for n in [&b"@eaDir"[..], b"#snapshot", b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin", b"@appdata", b"app.bin"] {
             assert!(all.iter().any(|x| x == n), "{} missing without hiding", String::from_utf8_lossy(n));
         }
         let hidden = names(&run(true));
-        for n in [&b"#snapshot"[..], b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin"] {
+        for n in [&b"#snapshot"[..], b"@sharesnap", b"thumb.jpg", b"old.bin", b"s.bin", b"@appdata", b"app.bin"] {
             assert!(!hidden.iter().any(|x| x == n), "{} still listed", String::from_utf8_lossy(n));
         }
-        for n in [&b"#recycle"[..], b"gone.bin", b"a.txt", b"@eaDir"] {
+        for n in [&b"#recycle"[..], b"gone.bin", b"a.txt", b"@eaDir", b"@mine", b"keep.bin"] {
             assert!(hidden.iter().any(|x| x == n), "{} should stay", String::from_utf8_lossy(n));
         }
     }

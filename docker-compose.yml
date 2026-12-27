@@ -14,19 +14,22 @@ services:
     init: true
 
     # Der Server lauscht im Container auf allen Adressen und verlangt eine Anmeldung.
-    # Vorgabe: ohne IX_USER und IX_PASSWORD ist die Anmeldung AUS (IX_AUTH=off). Das ist nur
-    # für Laufwerke gedacht, die nur lesend eingehängt sind und im eigenen Netz bleiben.
-    # Mit IX_USER und IX_PASSWORD ist sie an; mit IX_DELETE_ROOTS ist sie Pflicht (sonst
-    # startet der Server nicht). Die Werte stehen in der Datei `.env`
+    # Vorgabe (IX_AUTH=dsm): Anmeldedialog, die Konten prüft die Synology selbst per HTTPS
+    # (IX_DSM_URL, Standard https://host.docker.internal:5001), zugelassen ist die DSM-Gruppe
+    # IX_DSM_GROUP. IX_AUTH=local nimmt einen Benutzer aus IX_USER/IX_PASSWORD; IX_AUTH=off
+    # schaltet die Anmeldung ab, nur für Laufwerke, die nur lesend eingehängt sind und im
+    # eigenen Netz bleiben. Mit IX_DELETE_ROOTS ist die Anmeldung Pflicht (sonst startet der
+    # Server nicht). Die Werte stehen in der Datei `.env`
     # neben dieser Datei (Vorlage: `.env.example`, nicht im Repository), das Programm liest
     # sie bei jedem Start.
     # IX_ALLOWED_HOSTS (optional) nennt die Namen, unter denen die Seite erreichbar ist
     # (ohne Port). Ist die Liste gesetzt, werden andere Host-Header abgewiesen. Hinter dem
     # DSM-Reverse-Proxy gehört auch der Name hinein, den der Proxy weiterreicht.
-    # HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy).
+    # HTTPS kommt vom DSM-Reverse-Proxy (Anmeldeportal → Erweitert → Reverse Proxy); über reines
+    # HTTP läuft das Passwort im Klartext, die Anmeldeseite warnt davor.
     command: ["serve", "--listen", "0.0.0.0:7878", "--index-dir", "/data"]
     environment:
-      # Die Einstellungen (IX_AUTH, IX_USER, IX_PASSWORD, IX_ALLOWED_HOSTS, IX_DELETE_ROOTS)
+      # Die Einstellungen (IX_AUTH, IX_DSM_*, IX_USER, IX_PASSWORD, IX_ALLOWED_HOSTS, IX_DELETE_ROOTS)
       # liest das Programm bei jedem Start selbst aus der `.env`, die unten eingehängt ist.
       # So gilt eine Änderung schon nach einem Neustart des Containers; Docker selbst
       # übernimmt Umgebungswerte sonst nur beim Erstellen. Nur Änderungen an dieser Compose-Datei
@@ -34,9 +37,11 @@ services:
       IX_ENV_FILE: /config/.env
       # Hier hängen die Volumes und Laufwerke der NAS (siehe volumes). Schaltet die Synology-Erkennung ein.
       IX_HOST_ROOT: /host
-    # Prüft, dass der Server antwortet (das Programm fragt sich selbst, mit der Anmeldung aus der
-    # `.env`). Bei Fehlversuchen von außen (Sperre, 429) kann der Container kurz als „unhealthy“
-    # gelten, er wird deswegen nicht neu gestartet.
+    # Der Name der NAS aus Sicht des Containers, für die Anmeldung bei DSM (IX_DSM_URL).
+    # Die DSM-Firewall muss den Container-Netzbereich auf Port 5001 durchlassen.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Prüft, dass der Server antwortet (das Programm fragt sich selbst, ohne Anmeldung).
     healthcheck:
       test: ["CMD", "/usr/local/bin/inventoryx", "health"]
       interval: 30s
