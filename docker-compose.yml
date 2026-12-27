@@ -9,8 +9,7 @@ services:
     image: inventoryx-synology:local
     container_name: inventoryx
     restart: unless-stopped
-    # Kleiner Init-Prozess als PID 1: Das Programm hat keinen eigenen SIGTERM-Handler,
-    # als PID 1 würde es `docker stop` ignorieren.
+    # Kleiner Init-Prozess als PID 1 (räumt Kindprozesse ab). SIGTERM fängt das Programm selbst ab.
     init: true
 
     # Der Server lauscht im Container auf allen Adressen und verlangt eine Anmeldung.
@@ -64,6 +63,11 @@ services:
       - /volumeSATA1/satashare1-1:/host/volumeSATA1/satashare1-1:ro
       - /volumeSATA2/satashare2-1:/host/volumeSATA2/satashare2-1:ro
       # - /volumeUSB1/usbshare1-1:/host/volumeUSB1/usbshare1-1:ro
+      # Zum LÖSCHEN (ungetestet, siehe README): den Eintrag genau dieses Laufwerks OHNE `:ro`
+      # einhängen, also die Zeile oben für dieses Laufwerk durch die folgende ersetzen, dazu
+      # die zwei Capabilities unten aktivieren und IX_DELETE_ROOTS in der `.env` setzen.
+      # Alles, was `:ro` bleibt, kann nicht gelöscht werden. Ein Test mit einem Testordner kommt zuerst.
+      # - /volumeUSB1/usbshare1-1:/host/volumeUSB1/usbshare1-1
       # Gespeicherte Scans.
       - /volume1/docker/inventoryx/data:/data
       # Der Projektordner mit der `.env`, nur lesend. Ein Ordner statt der einzelnen Datei, damit
@@ -73,11 +77,16 @@ services:
     # Gehärtet: Dateisystem des Containers nur lesend (geschrieben wird nur nach /data),
     # keine Rechte außer dem Lesen fremder Dateien, keine Rechteausweitung.
     # Läuft als root, damit alle Dateien lesbar sind. DAC_READ_SEARCH erlaubt nur Lesen.
-    # Zum Löschen kämen DAC_OVERRIDE und FOWNER hinzu; die Standarddatei lässt sie bewusst weg.
+    # `read_only: true` gilt nur für das Dateisystem des Containers selbst, nicht für die
+    # eingehängten Laufwerke; dort entscheidet allein `:ro` am Volume.
     read_only: true
     cap_drop:
       - ALL
     cap_add:
       - DAC_READ_SEARCH
+      # Nur zum Löschen (zusammen mit dem Laufwerk ohne `:ro`, siehe volumes): Dateien anderer
+      # Besitzer löschen und deren Rechte ändern. Standardmäßig bewusst aus.
+      # - DAC_OVERRIDE
+      # - FOWNER
     security_opt:
       - no-new-privileges:true

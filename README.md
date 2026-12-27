@@ -4,7 +4,7 @@
 
 Zeigt, was auf deiner Synology Platz belegt. Jede Datei ist ein Rechteck, dessen Fläche der belegte Platz ist, und die Farbe zeigt die Dateiart. Große Brocken fallen sofort auf. Die Darstellung folgt [Disk Inventory X](https://www.derlien.com/) von Tjark Derlien: Ordnerbaum, Cushion-Treemap und Dateiarten-Liste, die gegenseitig verknüpft sind.
 
-> **Status: in Entwicklung, auf der NAS noch kaum erprobt.** Der Code für Synology ist geschrieben und besteht seine automatischen Tests (auf dem Mac). Auf einer echten NAS ist er erst in Teilen gelaufen. Der Stand steht im [`CHANGELOG.md`](CHANGELOG.md), die Planung in [`PLAN.md`](PLAN.md).
+> **Status: in Entwicklung, auf der NAS noch kaum erprobt.** Der Code für Synology ist geschrieben und besteht seine automatischen Tests (auf dem Mac). Auf einer echten NAS ist er erst in Teilen gelaufen. Der Stand steht im [`CHANGELOG.md`](CHANGELOG.md), Entwurf und offene Punkte in [`agent.md`](agent.md).
 
 > ## ⚠️ Löschen ist NICHT GETESTET
 >
@@ -74,7 +74,7 @@ Ohne Anmeldung sieht jeder, der den Port erreicht, die Datei- und Ordnernamen de
 - Nach 5 Fehlversuchen je Benutzer innerhalb einer Minute (und 50 insgesamt) wird die Anmeldung kurz gesperrt.
 - **DSM-Firewall:** Der Container erreicht die NAS über `host.docker.internal` (steht in `docker-compose.yml`). Die DSM-Firewall und die automatische Blockierung müssen Anfragen aus dem Docker-Netz auf Port 5001 zulassen, sonst meldet die Seite „Synology nicht erreichbar“.
 - **Zertifikat:** DSM hat meist ein selbst signiertes Zertifikat. Der Server merkt sich beim ersten Anmelden den Fingerabdruck (Datei `dsm-cert.sha256` im Datenordner) und akzeptiert danach nur dieses Zertifikat. Hat die NAS ein neues Zertifikat, meldet die Seite „Zertifikat geändert“; dann die Datei löschen oder `IX_DSM_CERT_SHA256` setzen. Beim allerersten Mal wird nicht geprüft, ob wirklich die NAS antwortet (Trust on first use).
-- **Ungeprüft auf einer echten NAS:** welcher DSM-Aufruf die Gruppen liefert (drei Wege werden der Reihe nach probiert und im Log genannt) und wie DSM bei Zwei-Faktor-Konten antwortet. Siehe `PLAN-LOGIN.md`, Schritt L6.
+- **Ungeprüft auf einer echten NAS:** welcher DSM-Aufruf die Gruppen liefert (drei Wege werden der Reihe nach probiert und im Log genannt) und wie DSM bei Zwei-Faktor-Konten antwortet. Siehe „Offene Punkte“ in [`agent.md`](agent.md).
 - Lokal entwickeln: `IX_AUTH=off cargo run -- serve` (eine NAS gibt es dort nicht).
 
 ### Änderungen an der `.env`: Neustart genügt

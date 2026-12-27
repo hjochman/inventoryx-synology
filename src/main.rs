@@ -33,6 +33,22 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Stops the server at once on SIGTERM (`docker stop`) and SIGINT (Ctrl-C). A process that is
+/// PID 1 ignores these signals unless it has a handler, and Docker would wait ten seconds for
+/// nothing before it kills the container. Only async-signal-safe calls are made in the handler.
+fn stop_on_signals() {
+    extern "C" fn stop(_: libc::c_int) {
+        const MSG: &[u8] = b"inventoryx: stopping (signal received)\n";
+        unsafe {
+            libc::write(2, MSG.as_ptr().cast(), MSG.len());
+            libc::_exit(0);
+        }
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(sig, stop as extern "C" fn(libc::c_int) as libc::sighandler_t); }
+    }
+}
+
 /// `IX_DELETE_ROOTS`: absolute folders, separated by commas. Spaces around a name and empty
 /// names are dropped, `..` is refused, and so is `/`. They are resolved (links) when used.
 fn parse_delete_roots(value: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -154,6 +170,7 @@ fn main() {
                 access.auth.as_ref().map_or("off".to_string(), |a| format!("on, {}", a.describe())),
                 access.hosts.as_ref().map_or("any".to_string(), |h| h.join(", "))));
             log::info(&format!("listening on {listen}"));
+            stop_on_signals();
             let app = api::App::new(platform, store, access.auth.clone());
             app.set_keep_scans(keep_scans);
             app.housekeeping();
