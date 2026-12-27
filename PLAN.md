@@ -1,7 +1,7 @@
 # Plan: InventoryX für Synology (DS1522+, DSM 7.x, Container Manager)
 
-Status: **final, bereit zur Umsetzung.** Basis ist dieser Fork von `DanITman/inventoryx` (GPL-3.0-or-later).
-Baseline: `cargo test` läuft lokal (macOS, Rust 1.101 über `brew install rustup`) mit 54 grünen Tests.
+Status: **in Umsetzung, Phasen 0 bis 3 sind im Code fertig, Phase 5 ist die nächste.** Siehe „Stand und nächste Schritte“ am Ende. Basis ist dieser Fork von `DanITman/inventoryx` (GPL-3.0-or-later).
+Baseline: `cargo test` läuft lokal (macOS, Rust 1.101 über `brew install rustup`), Ausgangsstand 54, jetzt 79 grüne Tests.
 
 ## Ziel
 
@@ -23,6 +23,11 @@ Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synolo
 | Sprache | Deutsch und Englisch, Umschalter im UI, Vorgabe nach Browser-Sprache |
 | Löschen | **standardmäßig aus**, im UI einschaltbar, nur mit Prüfungen und Sicherheitsabfragen (siehe unten) |
 | Rust lokal | ist installiert (`export PATH=/opt/homebrew/opt/rustup/bin:$PATH`) |
+| Backup-Laufwerke | **beide externen Platten werden als ext4 neu formatiert, gesichert wird komplett mit Hyper Backup** (siehe „Entscheidung: Backup-Laufwerke“). Das eigene `rsync --link-dest`-Skript entfällt. Für den Notfall am Mac ist Paragon extFS vorhanden |
+| Hardlinks (Phase 4) | bleiben im Plan, sind aber **nach hinten gerückt** (nach den Phasen 5 und 6, vor dem Löschen), weil der Hauptanlass (rsync-Backup auf HFS+) wegfällt |
+| Port, Image | Host-Port **5858** (7878 ist belegt), im Container 7878. Image `ubi9/ubi` auch zur Laufzeit, wegen `curl` für den Healthcheck |
+| Zugangsdaten | `.env` neben der Compose-Datei (`IX_USER`, `IX_PASSWORD`, optional `IX_ALLOWED_HOSTS`), Vorlage `.env.example`. `.env` ist in `.gitignore` und `.dockerignore` |
+| Arbeitsregeln | **Nichts Privates ins Repository** (Share-Namen, Hostname, Benutzer, Pfade der echten NAS; Fixtures mit erfundenen Namen). **Kein GitHub Actions.** **Commit und Push nur nach ausdrücklicher Zustimmung des Nutzers.** Der `README.md`-Abschnitt zum Kopieren per `scp` stammt vom Nutzer und bleibt |
 
 ## Rahmenbedingungen
 
@@ -30,8 +35,18 @@ Ein Web-Interface im Stil von Disk Inventory X, das als Container auf der Synolo
 |---|---|
 | Hardware | DS1522+ (AMD Ryzen R1600, x86_64), nur `linux/amd64` nötig |
 | Dateisystem | Btrfs-Volumes, jede Shared Folder ist ein Subvolume (eigene `st_dev`) |
-| Backup-Laufwerk | externes SATA-Laufwerk mit **HFS+**, befüllt per `rsync --link-dest` (Hardlinks) |
+| Backup-Laufwerke | zwei externe SATA-Laufwerke in den Einschüben 4 und 5, bisher **HFS+** (eines mit `rsync --link-dest`-Hardlinks, eines mit Hyper Backup). Künftig ext4 (siehe unten) |
 | Build | Container Manager, Projekt mit `build:`. Das Dockerfile führt `cargo test` aus |
+
+## Entscheidung: Backup-Laufwerke (ext4, Hyper Backup)
+
+Warum HFS+ bisher: Hardlinks und direktes Lesen am Mac. Unter DSM ist HFS+ zum Schreiben nicht belastbar (Deadlock, siehe „Erste Messungen“). Entschieden:
+
+- **Beide Platten als ext4 neu formatieren**, Backup nur noch mit **Hyper Backup**. Das alte Skript (`rsync --link-dest`, 30 Tages-Snapshots, nur ein Share) ist verworfen und gehört nicht ins Repository (es enthielt echte Pfade).
+- **Reihenfolge ohne Lücke:** (1) Hyper-Backup-Zeitplan deaktivieren, NAS neu starten. (2) `satashare2-1` (bisheriges Hyper-Backup-Ziel) zuerst als ext4 formatieren. (3) Neues Hyper-Backup-Ziel einrichten, erste Sicherung laufen lassen, am Mac mit dem Hyper Backup Explorer eine Datei zurückholen (das ist der eigentliche Test). (4) Erst danach `satashare1-1` (altes rsync-Backup, nur lesend eingehängt) formatieren und als zweites Ziel nutzen. Vorher nie beide gleichzeitig.
+- Wer die 30 Tage Historie behalten will, kopiert sie vorher mit `rsync -aH` (das `-H` erhält die Hardlinks, sonst wächst der Platzbedarf stark).
+- **Mac-Zugriff im Notfall:** Hyper-Backup-Ordner (`*.hbk`) sind Chunks mit Datenbank, der Finder öffnet sie nicht. Kostenlos geht es mit Synologys **Hyper Backup Explorer** (macOS, nach Angabe von hbkit nur als Intel-Version, läuft über Rosetta) oder dem Drittwerkzeug **hbkit** (`brew`, auch Apple Silicon, ungeprüft). Platte direkt am Mac: ext4 per Paragon extFS (kostenpflichtig, vorhanden), sonst über das Netzwerk (SMB) von der NAS.
+- **Was InventoryX von einem Hyper-Backup-Laufwerk zeigen kann (Phase 3, umgesetzt bzw. sicher machbar):** Füllstand (`statvfs`), Dateisystem, Gerät, Schreibschutz, Größe jedes `.hbk`-Ordners (ein Block in der Treemap), Zeitpunkt der letzten Änderung am `.hbk`-Ordner (Hinweis „seit N Tagen nicht gesichert“, **noch nicht gebaut**). **Nicht** machbar ohne Format-Kenntnis: Versionsliste, Datum der letzten erfolgreichen Sicherung, Inhalt (bei verschlüsselten Backups gar nicht). Das Format ist bei hbkit beschrieben, als spätere, freiwillige Erweiterung vormerken. Der Fehlerstatus von Hyper Backup liegt im DSM-Protokoll und ist aus dem Container nicht erreichbar. SMART und Temperatur: bewusst weggelassen (bräuchte `/dev` und mehr Rechte).
 
 ## Architektur
 
@@ -86,12 +101,22 @@ Die neue Plattform `Synology` (Erkennung über `IX_HOST_ROOT` oder `/host/etc/sy
 - Gefiltert werden Pseudo-Dateisysteme, `@docker`-Mounts und Mounts unter `/host/proc`, `/host/sys` und `/host/dev`.
 - Totalgröße und freier Platz kommen aus `statvfs`. Die Anzeige entfernt das Präfix `/host`.
 
-### Bekannte Laufwerke merken
+### Bekannte Laufwerke merken (umgesetzt)
 
-- `/data/drives.json` speichert pro externem Laufwerk einen Fingerabdruck (Dateisystemtyp, Gesamtgröße, Quellgerät, Mount-Name) und den Zeitpunkt des letzten Sichtens.
-- Das Laufwerk fehlt aktuell: es wird grau mit „nicht angeschlossen“ angezeigt, und der letzte Scan lässt sich weiter ansehen.
-- Dafür speichert `persist.rs` künftig **einen Scan pro Ziel** statt nur des zuletzt gemachten.
-- Vergessen lässt sich ein Laufwerk im UI.
+- `/data/drives.json` (`src/known.rs`) speichert pro externem Laufwerk Mount-Name (Schlüssel), Anzeigename, Detailtext, Gesamtgröße und den Zeitpunkt des letzten Sichtens. Geschrieben wird nur bei Änderung oder nach einer Stunde. Ein Laufwerk ohne Antwort (Größe 0) ändert nichts. **Vereinfachung:** Wird im selben Einschub ein anderes Laufwerk gesteckt, gilt es als dasselbe (der Schlüssel ist der Mount-Name, kein Fingerabdruck aus Gerät oder Größe).
+- Das Laufwerk fehlt aktuell: grau mit „Not connected, last seen …“, der letzte Scan lässt sich über „Open last scan“ weiter ansehen.
+- `persist.rs` speichert **einen Scan pro Ziel** (`scan-<Hash des Ziels>.ixindex`, Dateiformat Version 2, Kopfdaten für die Liste am Dateianfang). Beim Start öffnet sich der zuletzt fertige Scan.
+- Schnittstellen: `POST /api/open {target}` (gespeicherten Scan öffnen, 404 wenn keiner da ist), `POST /api/forget {target}` (nur getrennte `ext:`-Laufwerke, entfernt Eintrag und eigene Scan-Datei), `GET /api/targets` liefert pro Ziel `present`, `saved {finished, files, physical}` und bei getrennten Laufwerken `last_seen`.
+
+### Umgesetzte Erkennung (Abweichungen vom Entwurf oben)
+
+- Erkennung nur über die Umgebungsvariable `IX_HOST_ROOT` (Compose setzt `/host`), nicht über `synoinfo.conf`. Kein Ziel „System (DSM)“, kein `rslave`: Volumes und Laufwerke werden einzeln unter `/host/...` eingehängt.
+- Ziel-IDs: `vol:volume1`, `ext:volumeSATA1/satashare1-1`, `share:volume1/<name>`, `path:/volume1/...`. `spec_for` schlägt sie in der aktuellen Mount-Tabelle nach, ein Pfad außerhalb der erkannten Laufwerke ist ein unbekanntes Ziel (`..` und Symlinks werden aufgelöst).
+- Shared Folders: oberste Ordner eines Volumes ohne `.`, `@`, `#` am Anfang und ohne `lost+found`.
+- Zeitlimit 5 s pro Laufwerksliste (ein Thread pro Laufwerk), ein hängender Treiber zeigt „not responding“ und hält die Seite nicht an. **Ungetestet** gegen einen echten Hänger.
+- Die Gruppennamen („Volumes“, „External drives“, „Shared folders“) und die Detailtexte sind noch englisch, i18n kommt in Phase 6.
+- Die zweiten Mounts der Shares unter `@appdata/ContainerManager/all_shares` sind Mount-Punkte und werden vom Scanner nicht betreten (`may_enter` erlaubt nur Btrfs-Subvolumes ohne eigenen Mount und ZFS-Datasets). Dadurch zählt nichts doppelt.
+- Hot-Plug: neue Laufwerke brauchen einen Neustart des Projekts (Idee: Aufgabenplaner-Skript, das `/proc/mounts` vergleicht und neu startet, optional).
 
 ### Fallback, falls `rslave` auf DSM nicht klappt
 
@@ -190,11 +215,11 @@ Die vorhandenen Test-Hilfen (`remover`-Recorder, Panik bei echtem Löschen im Te
 |---|---|---|
 | 0 | **erledigt:** Unraid-Ballast entfernt, Repo `inventoryx-synology`, `README.md`, `agent.md`, `CHANGELOG.md` | `cargo test`: 54 grün |
 | 1 | **Dateien angelegt**; erster Build auf der DS1522+: Tests (55) und Release-Build grün, `ldd`-Prüfung grün, Export des Endimages scheiterte (`failed to get layer`), ein `COPY` statt vier hat das behoben; Image gebaut, Start scheiterte an `rslave` (Fallback mit expliziten Mounts) | Image baut, Tests im Build grün |
-| 2 | **Code fertig:** Listener, Basic Auth (`auth.rs`, Sperre nach 5 Fehlversuchen), Host-Liste (`IX_ALLOWED_HOSTS`), Origin-Prüfung für POST; Compose mit `command` und `.env`. Healthcheck per `curl`. Offen: Start auf der NAS, SIGTERM-Handler | 65 Tests grün, lokaler Test mit `curl`: 401/200/400/403/429 |
-| 3 | **Teil 1 fertig:** `Platform` mit Synology-Erkennung (`IX_HOST_ROOT`), Volumes, USB/SATA, Shared Folders, `ro`-Anzeige, Zeitlimit pro Laufwerk, Pfad-Beschränkung. **Offen:** bekannte Laufwerke merken (`drives.json`), ein Scan pro Ziel (`persist.rs`) | 73 Tests grün (Fixture-`mountinfo`, erfundene Namen), dann echtes NAS |
-| 4 | **Hardlinks:** deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“ | Fixture-Tests, Vergleich mit `du` auf dem Backup-Laufwerk |
-| 5 | Synology-Ordner (`@eaDir`, `#snapshot`, `#recycle`) | Größen gegen DSM-Speicher-Manager prüfen |
-| 6 | i18n Deutsch/Englisch, UI-Feinschliff | manuelle Prüfung im Browser |
+| 2 | **Code fertig und gepusht:** Listener auf Nicht-Loopback nur mit Login, Basic Auth (`auth.rs`, nach 5 Fehlversuchen in 60 s 429 für 60 s), Host-Liste (`IX_ALLOWED_HOSTS`), Origin-Prüfung für POST (403); Compose mit `command`, `.env`, `.env.example`, Healthcheck per `curl`. **Offen:** Start auf der NAS, SIGTERM-Handler (bis dahin `init: true`) | 65 Tests grün, lokaler Test mit `curl`: 401/200/400/403/429 |
+| 3 | **Teil 1 fertig:** `Platform` mit Synology-Erkennung (`IX_HOST_ROOT`), Volumes, USB/SATA, Shared Folders, `ro`-Anzeige, Zeitlimit pro Laufwerk, Pfad-Beschränkung. **Teil 2 fertig:** bekannte Laufwerke (`known.rs`, `drives.json`), ein Scan pro Ziel (`persist.rs`), `/api/open`, `/api/forget`, Oberfläche. Offen: Test auf der NAS | 79 Tests grün (Fixture-`mountinfo`, erfundene Namen), dann echtes NAS |
+| 5 | **als Nächstes:** Synology-Ordner (`@eaDir`, `#snapshot`, `@sharesnap` standardmäßig ausblenden, per Schalter sichtbar; `#recycle` wird gezählt) | Fixture-Tests, Größen gegen DSM-Speicher-Manager prüfen |
+| 6 | i18n Deutsch/Englisch, UI-Feinschliff (Unraid-Texte entfernen, `app.js` meldet bei 401 noch „Your Unraid session has ended“, `index.html` hat Unraid-Texte und „Show in File Manager“) | manuelle Prüfung im Browser |
+| 4 | **Hardlinks** (zurückgestellt, Reihenfolge 5, 6, 4, 7): deterministische Zuordnung, beide Ansichten, Link-Anzeige, „gibt frei“. HFS+-Hardlink-Test auf dem alten Laufwerk ist durch die Neuformatierung hinfällig, ein Test auf ext4 genügt | Fixture-Tests, Vergleich mit `du` |
 | 7 | Löschen mit Aktivierungsdialog, Pfad-Bestätigung, Audit-Log, optional `#recycle` | Tests mit Recorder, manueller Test mit Testordner |
 
 Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen sinnvollen Lösch-Dialog auf dem Backup-Laufwerk ist.
@@ -205,7 +230,7 @@ Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen si
 2. Verhalten der Btrfs-Subvolumes im Container (Mount-Punkt-Zuordnung in `mountinfo`) und der `all_shares`-Doppelmounts.
 3. **RAM und Scandauer** bei Millionen Dateien und Hardlinks. Der Index liegt im Speicher, die DS1522+ hat standardmäßig 8 GB. Die Messung kommt in Phase 4.
 4. Der Build von `build: context: <git-URL>` im Container Manager.
-5. HFS+ auf dem Backup-Laufwerk: Inode-/Link-Werte des Linux-Treibers, verstecktes Verzeichnis, Schreibschutz (siehe „HFS+ als Besonderheit“).
+5. ~~HFS+ auf dem Backup-Laufwerk~~ **erledigt durch die Entscheidung, auf ext4 umzustellen.** Nur noch relevant, solange `satashare1-1` als HFS+ lesend an der NAS hängt (Messung: Summe stimmt mit `du` überein).
 6. DSM-ACLs: Als root im Container ist alles lesbar. Nicht eingehängte, verschlüsselte Shares fehlen.
 7. Das Projekt ist jung (wenige Commits). Wir übernehmen die Pflege selbst.
 
@@ -221,6 +246,23 @@ Phase 4 steht vor dem Löschen, weil „gibt frei“ Voraussetzung für einen si
 6. **Eine Folge:** Nach dem Lösen sind Pull Requests an das Original nicht mehr direkt möglich. Soll die Hardlink-Korrektur zurück an das Original gehen, legen wir dafür kurzzeitig einen eigenen Fork an. Das ist optional.
 7. Das Lösen vom Fork-Netzwerk ist **nicht umkehrbar**. Die Entscheidung trifft der Repo-Eigentümer, das Umbenennen und Lösen kann ich nicht für dich auslösen.
 
-## Offene Detailfragen
+## Stand und nächste Schritte
 
-Keine. Noch zu tun auf GitHub: Issues aktivieren (Punkt 5).
+**Gepusht:** Phasen 0, 1, 2, Phase 3 Teil 1 (Commit `a2f0e0f`). **Lokal fertig, noch nicht auf GitHub:** Phase 3 Teil 2 (bekannte Laufwerke, ein Scan pro Ziel, `/api/open`, `/api/forget`, Oberfläche); 79 Tests grün, `node --check web/app.js` ok. Danach folgt Phase 5.
+
+**Zustand der NAS (Stand der letzten Meldung):** Der NAS-Neustart läuft, der festhängende Container `festive_hamilton` verschwindet damit. Das Projekt `inventoryx` ist angelegt. Auf der NAS liegt das Repo unter `/volume1/docker/inventoryx` (dort wurde `docker-compose.yml` per `sed` geändert, vor `git pull` also `git checkout docker-compose.yml`). Die Hyper-Backup-Zeitpläne sind zu deaktivieren, bis die Platten neu formatiert sind.
+
+**Ablauf auf der NAS nach dem Neustart:**
+1. `cd /volume1/docker/inventoryx && git checkout docker-compose.yml && git pull`
+2. `.env` aus `.env.example` anlegen (Passwort ohne `$` und `#`).
+3. Projekt neu bauen und starten (`sudo docker compose up -d --build`). Der Build prüft `cargo test`, `ldd` und `curl --version`.
+4. `http://<NAS>:5858` öffnen, anmelden. Prüfen: Liste der Volumes/Laufwerke, Scan eines Shares, Scan des Backup-Laufwerks (`satashare1-1`), Verhalten bei einem getrennten Laufwerk.
+5. `satashare2-1` bleibt aus dem Compose, bis es als ext4 neu formatiert ist (HFS+-Deadlock). Danach als weiteres `volumes`-Mount eintragen.
+
+**Offene Punkte (nicht als erledigt melden):**
+- Start und Gesundheit des Containers auf der NAS, Verhalten hinter dem DSM-Reverse-Proxy (welchen `Host` er weiterreicht; sonst `IX_ALLOWED_HOSTS` anpassen).
+- Aussehen der grauen Karten im Browser, nur Syntax geprüft.
+- Zeitlimit-Behandlung bei einem echten Hänger, kein Test dafür.
+- SIGTERM-Handler (Scan als PID 1 ignoriert SIGTERM, `init: true` fängt es ab).
+- Hinweis „Backup seit N Tagen nicht gesichert“ (Änderungszeit des `.hbk`-Ordners).
+- GitHub: Issues aktivieren (Punkt 5 oben).

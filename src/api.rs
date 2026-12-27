@@ -329,9 +329,10 @@ impl App {
     pub fn load_saved(&self) {
         if self.load_settled.load(Relaxed) || self.job.lock().unwrap().running { return; }
         let Some(dir) = self.store_dir() else { return };
-        if !dir.join(crate::persist::FILE_NAME).is_file() { return; }
+        if crate::persist::list(&dir).is_empty() { return; }
         self.load_settled.store(true, Relaxed);
-        if let Some((index, target)) = crate::persist::load(&dir) {
+        // Of all saved scans (one per target) the one finished last.
+        if let Some((index, target)) = crate::persist::load_latest(&dir) {
             let mut loaded = App::finish(index, target);
             loaded.from_disk = true;
             let mut slot = self.loaded.write().unwrap();
@@ -343,6 +344,68 @@ impl App {
     }
 
     fn loaded(&self) -> Option<Arc<Loaded>> { self.loaded.read().unwrap().clone() }
+
+    /// Opens the saved scan of `target` instead of scanning, for example of a drive that
+    /// is not connected right now.
+    pub fn open_saved(&self, target: &str) -> Result<(), (u16, String)> {
+        let dir = self.store_dir().ok_or((404, "This server has no folder for saved scans".to_string()))?;
+        if self.job.lock().unwrap().running { return Err((409, "A scan is already running".into())); }
+        if self.del_job.lock().unwrap().active { return Err((409, "A delete is still running".into())); }
+        let (index, target) = crate::persist::load(&dir, target).ok_or((404, "There is no saved scan of this".to_string()))?;
+        let mut loaded = App::finish(index, target);
+        loaded.from_disk = true;
+        *self.loaded.write().unwrap() = Some(Arc::new(loaded));
+        self.load_settled.store(true, Relaxed);
+        *self.saved.lock().unwrap() = Ok(Some(dir.to_string_lossy().into_owned()));
+        Ok(())
+    }
+
+    /// Removes a drive that is not connected from the remembered drives, together with its
+    /// saved scan (the program's own file). A connected drive cannot be forgotten.
+    pub fn forget_drive(&self, target: &str) -> Result<(), (u16, String)> {
+        let dir = self.store_dir().ok_or((404, "This server has no folder for saved scans".to_string()))?;
+        if !target.starts_with("ext:") { return Err((400, "Only external drives can be forgotten".into())); }
+        if self.platform.targets().iter().any(|t| t.id == target) {
+            return Err((400, "This drive is connected right now".into()));
+        }
+        let kept: Vec<crate::known::Known> = crate::known::load(&dir).into_iter().filter(|k| k.id != target).collect();
+        crate::known::save(&dir, &kept).map_err(|e| (500, format!("Could not update the list of drives: {e}")))?;
+        crate::persist::forget(&dir, target).map_err(|e| (500, format!("Could not remove the saved scan: {e}")))?;
+        let mut slot = self.loaded.write().unwrap();
+        if slot.as_ref().map_or(false, |l| l.target == target) { *slot = None; }
+        Ok(())
+    }
+
+    /// The targets to scan, the external drives seen before (grey when not connected) and
+    /// what is saved for each.
+    fn targets_json(&self) -> Value {
+        let present = self.platform.targets();
+        let dir = self.store_dir();
+        let saved = dir.as_ref().map(|d| crate::persist::list(d)).unwrap_or_default();
+        let mut gone: Vec<crate::known::Known> = Vec::new();
+        if let (true, Some(dir)) = (self.platform.is_synology(), &dir) {
+            let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let connected: Vec<crate::known::Known> = present.iter().filter(|t| t.id.starts_with("ext:"))
+                .map(|t| crate::known::Known { id: t.id.clone(), label: t.label.clone(), detail: t.detail.clone(),
+                                               total: t.total, last_seen: 0 }).collect();
+            let (known, dirty) = crate::known::update(crate::known::load(dir), &connected, now);
+            // Not worth failing the page for; the drives are remembered on the next call.
+            if dirty { let _ = crate::known::save(dir, &known); }
+            gone = known.into_iter().filter(|k| !present.iter().any(|t| t.id == k.id)).collect();
+        }
+        let saved_of = |id: &str| saved.iter().find(|s| s.target == id)
+            .map(|s| json!({ "finished": s.finished_ms / 1000, "files": s.files, "physical": s.physical }));
+        let mut items: Vec<Value> = present.into_iter().map(|t| json!({
+            "id": t.id, "label": t.label, "detail": t.detail, "group": t.group,
+            "total": t.total, "free": t.free, "present": true, "saved": saved_of(&t.id) })).collect();
+        // Drives that are gone sit with the external drives, ahead of the shared folders.
+        let at = items.iter().position(|i| i["group"] == "Shared folders").unwrap_or(items.len());
+        let absent = gone.iter().map(|k| json!({
+            "id": k.id, "label": k.label, "detail": "not connected", "group": "External drives",
+            "total": k.total, "free": 0, "present": false, "last_seen": k.last_seen, "saved": saved_of(&k.id) }));
+        items.splice(at..at, absent);
+        json!({ "targets": items })
+    }
 
     pub fn finish(index: Index, target: String) -> Loaded {
         let st = stats::compute(&index, ROOT);
@@ -466,16 +529,27 @@ impl App {
             ("GET", "/outline.js") => return stat("text/javascript; charset=utf-8", OUTLINE_JS),
             ("GET", "/style.css") => return stat("text/css; charset=utf-8", STYLE_CSS),
             ("GET", "/api/status") => return Response::json(self.status()),
-            ("GET", "/api/targets") => {
-                let items: Vec<Value> = self.platform.targets().into_iter().map(|t| json!({
-                    "id": t.id, "label": t.label, "detail": t.detail, "group": t.group,
-                    "total": t.total, "free": t.free })).collect();
-                return Response::json(json!({ "targets": items }));
-            }
+            ("GET", "/api/targets") => return Response::json(self.targets_json()),
             ("POST", "/api/scan") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let Some(target) = body["target"].as_str() else { return Response::error(400, "Missing target") };
                 return match self.start_scan(target) {
+                    Ok(()) => Response::json(json!({ "ok": true })),
+                    Err((code, msg)) => Response::error(code, &msg),
+                };
+            }
+            ("POST", "/api/open") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let Some(target) = body["target"].as_str() else { return Response::error(400, "Missing target") };
+                return match self.open_saved(target) {
+                    Ok(()) => Response::json(json!({ "ok": true })),
+                    Err((code, msg)) => Response::error(code, &msg),
+                };
+            }
+            ("POST", "/api/forget") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let Some(target) = body["target"].as_str() else { return Response::error(400, "Missing target") };
+                return match self.forget_drive(target) {
                     Ok(()) => Response::json(json!({ "ok": true })),
                     Err((code, msg)) => Response::error(code, &msg),
                 };
@@ -943,5 +1017,71 @@ mod tests {
         let st = body(&get(&app, "/api/status", &[]));
         assert!(st["deleting"]["error"].as_str().unwrap().contains("refresh the scan"));
         assert_eq!(body(&get(&app, "/api/search", &[("q", "a.mkv")]))["total"], 1);
+    }
+
+    /// A NAS with a volume and one external drive that is then unplugged (its mount entry
+    /// disappears). Names are invented.
+    #[test]
+    fn a_drive_seen_before_stays_listed_and_its_scan_can_be_opened() {
+        let root = fixture("api-nas");
+        let host = root.join("host");
+        write(&host.join("volumeUSB1/usbshare1-1/doc.txt"), 100);
+        write(&host.join("volume1/photo/a.jpg"), 10);
+        let (h, ext) = (host.display(), "ext:volumeUSB1/usbshare1-1");
+        let volume = format!("1 0 0:1 / {h}/volume1 rw - btrfs /dev/v rw\n");
+        let usb = format!("2 0 0:2 / {h}/volumeUSB1/usbshare1-1 rw - ext4 /dev/usb1p1 rw\n");
+        let table = root.join("mountinfo");
+        std::fs::write(&table, format!("{volume}{usb}")).unwrap();
+        let platform = Platform { unraid_mnt: None, pools_cfg: "/nonexistent".into(), boot_config: "/nonexistent".into(),
+                                  synology: Some(crate::platform::Synology { host_root: host, mountinfo: table.clone() }) };
+        let app = App::new(platform, Store::Dir(fixture("api-nas-store")));
+        let targets = |app: &Arc<App>| body(&get(app, "/api/targets", &[]))["targets"].as_array().unwrap().clone();
+        let find = |t: &[Value], id: &str| t.iter().find(|x| x["id"] == id).cloned();
+        let scan = |id: &str| {
+            assert_eq!(post(&app, "/api/scan", json!({ "target": id })).status, 200);
+            wait_ready(&app);
+            for _ in 0..500 {
+                if !body(&get(&app, "/api/status", &[]))["scan"]["saved_to"].is_null() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        let t = targets(&app);
+        assert_eq!(find(&t, ext).unwrap()["present"], true);
+        assert!(find(&t, ext).unwrap()["saved"].is_null());
+        scan(ext);
+        scan("vol:volume1");
+        assert_eq!(body(&get(&app, "/api/status", &[]))["scan"]["target"], "vol:volume1");
+
+        // Unplugged: still listed, grey, with the scan of that drive.
+        std::fs::write(&table, &volume).unwrap();
+        let t = targets(&app);
+        let gone = find(&t, ext).unwrap();
+        assert_eq!((&gone["present"], gone["detail"].as_str().unwrap()), (&json!(false), "not connected"));
+        assert_eq!(gone["saved"]["files"], 1);
+        assert!(gone["total"].as_u64().unwrap() > 0);
+        assert_eq!(find(&t, "vol:volume1").unwrap()["saved"]["files"], 1);
+        let order: Vec<&str> = t.iter().map(|x| x["group"].as_str().unwrap()).collect();
+        assert_eq!(order, ["Volumes", "External drives", "Shared folders"]);
+
+        // Its saved scan opens without scanning; the scan of the volume is still saved.
+        assert_eq!(post(&app, "/api/open", json!({ "target": ext })).status, 200);
+        let st = body(&get(&app, "/api/status", &[]));
+        assert_eq!((st["scan"]["target"].as_str().unwrap(), &st["scan"]["from_disk"]), (ext, &json!(true)));
+        assert_eq!(post(&app, "/api/open", json!({ "target": "vol:volume1" })).status, 200);
+        assert_eq!(post(&app, "/api/open", json!({ "target": "vol:volume2" })).status, 404);
+        assert_eq!(post(&app, "/api/open", json!({})).status, 400);
+
+        // Only a drive that is gone can be forgotten, and only external drives.
+        assert_eq!(post(&app, "/api/forget", json!({ "target": "vol:volume1" })).status, 400);
+        std::fs::write(&table, format!("{volume}{usb}")).unwrap();
+        assert_eq!(post(&app, "/api/forget", json!({ "target": ext })).status, 400);
+        std::fs::write(&table, &volume).unwrap();
+        assert_eq!(post(&app, "/api/open", json!({ "target": ext })).status, 200);
+        assert_eq!(post(&app, "/api/forget", json!({ "target": ext })).status, 200);
+        assert!(find(&targets(&app), ext).is_none());
+        assert_eq!(post(&app, "/api/open", json!({ "target": ext })).status, 404);
+        assert_eq!(body(&get(&app, "/api/status", &[]))["state"], "idle", "the forgotten drive's scan was on screen");
+        assert_eq!(post(&app, "/api/open", json!({ "target": "vol:volume1" })).status, 200);
     }
 }

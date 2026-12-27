@@ -1,9 +1,11 @@
 // InventoryX — saving the index to disk and loading it back.
 //
-// The saved scan lets the page open straight into the last result after a reboot or a
-// restart of the program. The file is the program's own; it is created or overwritten in
-// place and marked complete only after everything has been written, so a crash halfway
-// leaves a file that is ignored, never a wrong one.
+// Saved scans let the page open straight into a result after a reboot or a restart of the
+// program, and keep the result of a drive that is not connected right now. There is one
+// file per scan target, so scanning one target never replaces another's result. The files
+// are the program's own; each is created or overwritten in place and marked complete only
+// after everything has been written, so a crash halfway leaves a file that is ignored,
+// never a wrong one.
 // GPL-3.0-or-later.
 
 use crate::index::*;
@@ -15,10 +17,22 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"IXINDEX\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 40;
 const VALID_AT: u64 = 8;
-pub const FILE_NAME: &str = "last-scan.ixindex";
+
+/// What a saved scan says about itself, for the list of targets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub target: String,
+    pub label: String,
+    pub finished_ms: u64,
+    pub physical: u64,
+    pub files: u64,
+}
+
+/// The file of one target. The name is a hash, so no target id can name another folder.
+pub fn file_name(target: &str) -> String { format!("scan-{:016x}.ixindex", checksum(target.as_bytes())) }
 
 fn checksum(bytes: &[u8]) -> u64 {
     // FNV-1a, eight bytes at a time: enough to catch truncation and corruption.
@@ -58,6 +72,9 @@ fn encode(ix: &Index, target: &str) -> Vec<u8> {
     let mut p = Vec::with_capacity(node_bytes + ix.names.len() + 4096);
     put(&mut p, target.as_bytes());
     put(&mut p, ix.label.as_bytes());
+    // Read by `peek` from the first bytes, without loading the index.
+    let finished = ix.finished.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    for v in [finished, ix.nodes[0].physical, ix.nodes[0].files as u64] { p.extend_from_slice(&v.to_le_bytes()); }
     put(&mut p, &ix.display_root);
     p.extend_from_slice(&(ix.sources.len() as u64).to_le_bytes());
     for s in &ix.sources {
@@ -67,7 +84,6 @@ fn encode(ix: &Index, target: &str) -> Vec<u8> {
     let kinds = ix.kinds.names();
     p.extend_from_slice(&(kinds.len() as u64).to_le_bytes());
     for k in &kinds { put(&mut p, k.as_bytes()); }
-    let finished = ix.finished.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     for v in [ix.unreadable as u64, finished, ix.duration.as_millis() as u64, ix.fs_total, ix.fs_free] {
         p.extend_from_slice(&v.to_le_bytes());
     }
@@ -91,7 +107,7 @@ fn encode(ix: &Index, target: &str) -> Vec<u8> {
 /// Writes the index to `dir`, creating that one folder if needed (never its parents).
 pub fn save(dir: &Path, ix: &Index, target: &str) -> std::io::Result<PathBuf> {
     if !dir.is_dir() { std::fs::create_dir(dir)?; }
-    let path = dir.join(FILE_NAME);
+    let path = dir.join(file_name(target));
     let bytes = encode(ix, target);
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
@@ -113,6 +129,7 @@ fn decode(buf: &[u8]) -> Option<(Index, String)> {
     let mut r = Reader { buf: payload, at: 0 };
     let target = r.string()?;
     let label = r.string()?;
+    for _ in 0..3 { r.u64()?; } // the summary, see `encode`
     let display_root = r.bytes()?.to_vec();
     let mut sources = Vec::new();
     for _ in 0..r.u64()?.min(256) {
@@ -145,14 +162,55 @@ fn decode(buf: &[u8]) -> Option<(Index, String)> {
     ix.is_consistent(kind_count).then_some((ix, target))
 }
 
-/// Loads the saved index from `dir`, or None if there is none or it is damaged.
-pub fn load(dir: &Path) -> Option<(Index, String)> {
+/// Only a file this program's own user wrote, that nobody else can write to.
+pub(crate) fn trusted(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let path = dir.join(FILE_NAME);
-    // Only a file this program's own user wrote, that nobody else can write to.
-    let md = std::fs::symlink_metadata(&path).ok()?;
-    if !md.is_file() || md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o022 != 0 { return None; }
-    decode(&std::fs::read(path).ok()?)
+    std::fs::symlink_metadata(path).map_or(false, |md| {
+        md.is_file() && md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o022 == 0
+    })
+}
+
+/// Reads what `encode` put first, from the start of the file only. The checksum is not
+/// checked here (that needs the whole file); `load` does.
+fn peek(path: &Path) -> Option<Saved> {
+    if !trusted(path) { return None; }
+    let mut buf = vec![0u8; 4096];
+    let n = std::fs::File::open(path).ok()?.read_at(&mut buf, 0).ok()?;
+    if n < HEADER || &buf[..8] != MAGIC || buf[8] != 1 { return None; }
+    if u32::from_le_bytes(buf[16..20].try_into().unwrap()) != VERSION { return None; }
+    let mut r = Reader { buf: &buf[HEADER..n], at: 0 };
+    Some(Saved { target: r.string()?, label: r.string()?, finished_ms: r.u64()?, physical: r.u64()?, files: r.u64()? })
+}
+
+/// The saved scans in `dir`, newest first.
+pub fn list(dir: &Path) -> Vec<Saved> {
+    let mut v: Vec<Saved> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| { let n = e.file_name(); let n = n.to_string_lossy(); n.starts_with("scan-") && n.ends_with(".ixindex") })
+        // A file must carry the name of the target it holds; a copy under another name is not listed.
+        .filter_map(|e| peek(&e.path()).filter(|s| e.file_name().to_string_lossy() == file_name(&s.target)))
+        .collect();
+    v.sort_by(|a, b| b.finished_ms.cmp(&a.finished_ms).then_with(|| a.target.cmp(&b.target)));
+    v
+}
+
+/// Loads the saved index of `target` from `dir`, or None if there is none or it is damaged.
+pub fn load(dir: &Path, target: &str) -> Option<(Index, String)> {
+    let path = dir.join(file_name(target));
+    if !trusted(&path) { return None; }
+    decode(&std::fs::read(path).ok()?).filter(|(_, t)| t == target)
+}
+
+/// The most recently finished saved scan.
+pub fn load_latest(dir: &Path) -> Option<(Index, String)> {
+    list(dir).into_iter().find_map(|s| load(dir, &s.target))
+}
+
+/// Removes the saved scan of `target` (the program's own file). Nothing saved is not an error.
+pub fn forget(dir: &Path, target: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(file_name(target))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -172,8 +230,8 @@ mod tests {
     fn round_trip_keeps_everything() {
         let (ix, store) = sample();
         let path = save(&store, &ix, "share:Media").unwrap();
-        assert!(path.ends_with(FILE_NAME));
-        let (back, target) = load(&store).unwrap();
+        assert!(path.ends_with(file_name("share:Media")));
+        let (back, target) = load(&store, "share:Media").unwrap();
         assert_eq!(target, "share:Media");
         assert_eq!(back.nodes.len(), ix.nodes.len());
         assert_eq!(back.label, ix.label);
@@ -190,11 +248,37 @@ mod tests {
         // a file others could have written is not trusted
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(load(&store).is_none());
+        assert!(load(&store, "share:Media").is_none() && list(&store).is_empty());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         // saving again over the old file works
         save(&store, &ix, "share:Media").unwrap();
-        assert!(load(&store).is_some());
+        assert!(load(&store, "share:Media").is_some());
+    }
+
+    #[test]
+    fn each_target_has_its_own_file_and_the_list_is_newest_first() {
+        let (ix, store) = sample();
+        let mut older = ix.clone();
+        older.finished = UNIX_EPOCH + Duration::from_secs(1_000);
+        older.label = "Old".into();
+        save(&store, &older, "ext:volumeUSB1/usbshare1-1").unwrap();
+        save(&store, &ix, "vol:volume1").unwrap();
+        assert_ne!(file_name("vol:volume1"), file_name("ext:volumeUSB1/usbshare1-1"));
+        let l = list(&store);
+        assert_eq!(l.iter().map(|s| s.target.as_str()).collect::<Vec<_>>(), ["vol:volume1", "ext:volumeUSB1/usbshare1-1"]);
+        assert_eq!((l[1].label.as_str(), l[1].finished_ms), ("Old", 1_000_000));
+        assert_eq!((l[0].files, l[0].physical), (ix.nodes[0].files as u64, ix.nodes[0].physical));
+        assert_eq!(load(&store, "ext:volumeUSB1/usbshare1-1").unwrap().0.label, "Old");
+        assert_eq!(load_latest(&store).unwrap().1, "vol:volume1");
+        assert!(load(&store, "vol:volume2").is_none());
+        // a file under another target's name is not taken for that target
+        std::fs::copy(store.join(file_name("vol:volume1")), store.join(file_name("vol:volume2"))).unwrap();
+        assert!(load(&store, "vol:volume2").is_none());
+        // forgetting removes only that target's file
+        forget(&store, "ext:volumeUSB1/usbshare1-1").unwrap();
+        forget(&store, "ext:volumeUSB1/usbshare1-1").unwrap();
+        assert!(load(&store, "ext:volumeUSB1/usbshare1-1").is_none());
+        assert!(load(&store, "vol:volume1").is_some());
     }
 
     #[test]
@@ -214,7 +298,7 @@ mod tests {
         other[16] = 99;
         assert!(decode(&other).is_none(), "other version");
         assert!(decode(b"short").is_none());
-        assert!(load(&store).is_none(), "nothing saved yet");
+        assert!(load(&store, "t").is_none() && load_latest(&store).is_none() && list(&store).is_empty(), "nothing saved yet");
     }
 
     #[test]

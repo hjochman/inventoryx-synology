@@ -8,7 +8,27 @@ Web-Oberfläche im Stil von Disk Inventory X, die als Container auf einer **Syno
 
 Das Cargo-Paket heißt `inventoryx-synology`, das Binary `inventoryx`. Die Unraid-Plugin-Dateien sind entfernt.
 
-Stand: siehe oberster Abschnitt im Changelog und die Phasentabelle in `PLAN.md`.
+Stand: siehe „Stand und nächste Schritte“ am Ende von `PLAN.md`, die Phasentabelle dort und den obersten Abschnitt im Changelog. Kurz: Phasen 0 bis 3 sind im Code fertig (79 Tests), als Nächstes kommt Phase 5 (Synology-Ordner ausblenden), dann 6 (i18n), 4 (Hardlinks), 7 (Löschen). Auf der NAS ist noch nichts gestartet getestet.
+
+## Entscheidungen des Nutzers (final, nicht erneut aufrollen)
+
+- Antworten und Dokumente auf **Deutsch**, Code, Bezeichner, Commit-Titel englisch.
+- **Commit und Push nur nach ausdrücklicher Zustimmung.** Vorher fragen, der Nutzer bestätigt bisher jedes Mal.
+- **Nichts Privates ins Repository.** Der Nutzer hat ein lokales Backup-Skript und einen Ordner `backup/` nur zur Besprechung angelegt und wieder gelöscht: nie einchecken. Der `README.md`-Abschnitt zum `scp`-Kopieren stammt vom Nutzer und bleibt.
+- Kein GitHub Actions. Gebaut wird im Container Manager der NAS.
+- Beide externen Platten werden als **ext4** neu formatiert, gesichert wird komplett mit **Hyper Backup** (Paragon extFS für den Notfall am Mac). Das `rsync --link-dest`-Skript entfällt. Hardlinks (Phase 4) sind zurückgestellt.
+- Basic Auth mit einem Benutzer, HTTPS über den DSM-Reverse-Proxy. UI zweisprachig. `@eaDir`, `#snapshot`, `@sharesnap` standardmäßig ausblenden, `#recycle` zählen. Löschen standardmäßig aus (Details in `PLAN.md`).
+- Host-Port 5858, Image `ubi9/ubi` (Builder und Laufzeit), Compose mit `.env` (`IX_USER`, `IX_PASSWORD`, `IX_ALLOWED_HOSTS`) und `IX_HOST_ROOT=/host`.
+
+## Umgebungsvariablen und Schnittstellen
+
+| Variable | Wirkung |
+|---|---|
+| `IX_USER`, `IX_PASSWORD` oder `IX_PASSWORD_FILE` | Login (Pflicht für jede Nicht-Loopback-Adresse); unvollständig = Startfehler |
+| `IX_ALLOWED_HOSTS` | kommagetrennte Host-Namen ohne Port; ohne Liste wird der Host-Header nur ohne Login geprüft |
+| `IX_HOST_ROOT` | schaltet die Synology-Erkennung ein (Compose: `/host`) |
+
+Routen (alle hinter dem Login): `GET /api/status`, `GET /api/targets`, `POST /api/scan`, `POST /api/open`, `POST /api/forget`, `POST /api/cancel`, `POST /api/unload`, `POST /api/delete` (nur Unraid), dazu die Leseroutinen für Baum, Treemap, Statistik und Suche.
 
 ## Umgebung und Befehle
 
@@ -23,6 +43,7 @@ export PATH=/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH
 | alle Tests | `cargo test` |
 | einzelner Test | `cargo test <name>` |
 | lokaler Server | `cargo run -- serve` (nur `127.0.0.1:7878`) |
+| JS prüfen | `node --check web/app.js` |
 | Linux-Binary | `./scripts/build.sh` (Ziel `x86_64-unknown-linux-musl`, braucht `rustup target add`) |
 
 Docker ist lokal nicht installiert (nur `podman`). Der Container-Build läuft auf der Synology.
@@ -38,9 +59,10 @@ Es gibt **keine GitHub Actions**. Die Qualitätssicherung ist `cargo test` lokal
 | `src/main.rs`, `src/http.rs` | Start, eigener minimaler HTTP-Server mit Host-, Anmelde- und Origin-Prüfung |
 | `src/auth.rs` | Basic Auth (`IX_USER`, `IX_PASSWORD`/`IX_PASSWORD_FILE`), Sperre nach Fehlversuchen |
 | `src/api.rs` | Routen, Scan-Verwaltung, Lösch-Ablauf |
+| `src/persist.rs`, `src/known.rs` | ein gespeicherter Scan pro Ziel; gemerkte externe Laufwerke (`drives.json`) |
 | `src/platform.rs` | welche Ziele es gibt (Unraid; Synology über `IX_HOST_ROOT` und die Mount-Tabelle) |
 | `src/scan.rs` | paralleler Scanner, Mount-Regeln, Hardlinks |
-| `src/index.rs`, `src/persist.rs` | Index im Speicher, gespeicherter Scan |
+| `src/index.rs` | Index im Speicher |
 | `src/layout.rs`, `src/stats.rs`, `src/kinds.rs` | Treemap, Statistik, Dateiarten |
 | `src/guard.rs`, `src/remove.rs` | Regeln und Ausführung des Löschens |
 | `web/` | Oberfläche (Vanilla-JS, in das Binary eingebettet) |
@@ -54,7 +76,8 @@ Abhängigkeiten sind absichtlich knapp: `libc`, `memchr`, `serde_json`. Neue Cra
 - **Lizenz:** GPL-3.0-or-later. Urheberhinweise der Ausgangsdateien bleiben stehen. Eigene Änderungen an übernommenen Dateien kommen in den Changelog.
 - **Changelog pflegen:** Jede fachliche Änderung bekommt einen Eintrag unter „Unveröffentlicht“ (Hinzugefügt, Geändert, Behoben, Entfernt).
 - **Tests:** Vor dem Abschluss `cargo test` ausführen und das Ergebnis nennen. Neue Logik bekommt Tests nach dem Muster der vorhandenen (Fixtures über `scan::testutil`).
-- **Kein Commit, kein Push** ohne ausdrücklichen Auftrag.
+- **Kein Commit, kein Push** ohne ausdrückliche Zustimmung (vorher fragen).
+- Nach Code-Änderungen `cargo test` und, bei Änderungen an `web/`, `node --check web/app.js`. Ehrlich sagen, was nicht prüfbar war (NAS, Browser, hängender Treiber).
 
 ## Sicherheit (nicht aufweichen)
 
@@ -90,10 +113,14 @@ Das externe SATA-Backup-Laufwerk nutzt **`rsync --link-dest`** auf **HFS+**. Har
 
 ## Bekannte Stolperfallen auf der NAS
 
-- Der HFS+-Treiber von DSM hat beim Schreiben einen Deadlock (Hyper-Backup-Ziel `satashare2-1`, seit Wochen hängende Kernel-Prozesse). HFS+ nie mit Schreiblast an der NAS betreiben.
+- Der HFS+-Treiber von DSM hat beim Schreiben einen Deadlock (Hyper-Backup-Ziel `satashare2-1`, seit Wochen hängende Kernel-Prozesse, `dmesg` zeigt immer wieder dieselbe Kette `hfsplus_file_extend → hfsplus_ext_read_extent → hfsplus_find_init`). HFS+ nie mit Schreiblast an der NAS betreiben. Beide Platten werden deshalb auf ext4 umgestellt.
 - Das Laufwerk `satashare2-1` (Hyper Backup, HFS+) hat hängende Kernel-Prozesse. **Nicht in den Container einhängen**, bis es repariert ist. Ein Container-Start mit diesem Mount bleibt im Kernel stecken und lässt sich nur durch einen NAS-Neustart beenden.
+- Vor dem Neustart der NAS den Hyper-Backup-Zeitplan deaktivieren, sonst hängt es danach wieder.
+- Der Container Manager startet alle paar Sekunden `docker-compose … ps -qa`; bei hängendem Daemon stauen sich diese Prozesse (`sudo pkill -f 'docker-compose -p inventoryx'`). `sudo synopkg restart ContainerManager` hilft nur, solange kein `runc` in `D` steht.
+- Der Legacy-Builder der Synology scheitert bei mehreren `COPY --from`-Schritten hintereinander (`failed to get layer`): ein einziges `COPY --from=build /rootfs/ /` verwenden.
+- Der Scan als PID 1 ignoriert SIGTERM (`init: true` in Compose).
 - Hängende Container nie mit wiederholtem `docker rm -f` oder Neustarts des Container Managers bearbeiten, wenn `ps` einen `runc`-Prozess im Zustand `D` zeigt.
 
 ## Offene Punkte
 
-Siehe „Risiken und Prüfpunkte auf dem NAS“ in `PLAN.md`. Was ohne echtes NAS nicht prüfbar ist (`rslave`-Mount, HFS+-Hardlinks, RAM-Bedarf), nicht als erledigt melden.
+Siehe „Stand und nächste Schritte“ und „Risiken und Prüfpunkte auf dem NAS“ in `PLAN.md`. Was ohne echtes NAS nicht prüfbar ist (Start auf der NAS, Reverse-Proxy-Host, hängender Treiber, RAM-Bedarf, Aussehen im Browser), nicht als erledigt melden.

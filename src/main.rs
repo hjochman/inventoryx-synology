@@ -11,6 +11,7 @@ mod guard;
 mod remove;
 mod http;
 mod index;
+mod known;
 mod kinds;
 mod layout;
 mod persist;

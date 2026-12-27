@@ -95,15 +95,21 @@ async function loadTargets() {
         cards.className = 'cards';
         box.append(h, cards);
       }
-      const card = document.createElement('button');
-      card.className = 'card';
+      const wrap = document.createElement('div');
+      wrap.className = 'card-wrap';
+      // A drive seen before that is not connected now: shown grey, only its saved scan can be opened.
+      const gone = t.present === false;
+      const card = document.createElement(gone ? 'div' : 'button');
+      card.className = 'card' + (gone ? ' gone' : '');
       const name = document.createElement('span');
       name.className = 'card-name';
       name.textContent = t.label;
       const detail = document.createElement('span');
       detail.className = 'card-detail';
       card.append(name, detail);
-      if (t.total > 0) {
+      if (gone) {
+        detail.textContent = `Not connected${t.total > 0 ? ', ' + fmtSize(t.total) : ''}, last seen ${ago(t.last_seen)}`;
+      } else if (t.total > 0) {
         const used = t.total - t.free;
         detail.textContent = `${fmtSize(used)} used of ${fmtSize(t.total)}`;
         const meter = document.createElement('div');
@@ -116,9 +122,48 @@ async function loadTargets() {
       } else {
         detail.textContent = t.detail;
       }
-      card.addEventListener('click', () => startScan(t.id, t.label));
-      cards.appendChild(card);
+      wrap.appendChild(card);
+      if (!gone) card.addEventListener('click', () => startScan(t.id, t.label));
+      if (t.saved || gone) {
+        const extra = document.createElement('div');
+        extra.className = 'card-extra';
+        if (t.saved) extra.appendChild(smallButton(`Open last scan (${ago(t.saved.finished)})`, () => openSaved(t.id)));
+        if (gone) extra.appendChild(smallButton('Forget', () => forgetDrive(t.id, t.label)));
+        wrap.appendChild(extra);
+      }
+      cards.appendChild(wrap);
     }
+  } catch (e) {
+    startError(e.message);
+  }
+}
+
+function smallButton(text, onClick) {
+  const b = document.createElement('button');
+  b.className = 'btn small';
+  b.textContent = text;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+async function openSaved(target) {
+  startError('');
+  try {
+    await api('open', null, { target });
+    S.showStart = false;
+    S.scan = null;
+    await poll(true);
+  } catch (e) {
+    startError(e.message);
+  }
+}
+
+async function forgetDrive(target, label) {
+  if (!confirm(`Forget ${label}? Its saved scan is removed from this server. The drive itself is not touched.`)) return;
+  startError('');
+  try {
+    await api('forget', null, { target });
+    await loadTargets();
   } catch (e) {
     startError(e.message);
   }

@@ -7,6 +7,11 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 ## [Unveröffentlicht]
 
 ### Hinzugefügt
+- Phase 3 (zweiter Teil): **Ein gespeicherter Scan pro Ziel.** `persist.rs` schreibt `scan-<Hash>.ixindex` statt einer einzigen `last-scan.ixindex`; ein neuer Scan überschreibt nur das eigene Ziel. Dateiformat Version 2 (die Kopfdaten für die Liste stehen am Dateianfang, ältere Dateien werden ignoriert und neu angelegt). Beim Start öffnet sich der zuletzt fertige Scan.
+- Phase 3: **Bekannte Laufwerke** (`src/known.rs`, `drives.json` im Datenordner). Externe Laufwerke, die einmal angeschlossen waren, bleiben grau mit „Not connected, last seen …“ in der Liste. Die Datei wird nur bei Änderung oder nach einer Stunde neu geschrieben. Ein Laufwerk, das nicht antwortet (Größe 0), ändert nichts an den gemerkten Werten. Der Schlüssel ist der Mount-Name; wird in demselben Einschub ein anderes Laufwerk gesteckt, gilt es als dasselbe.
+- Phase 3: `POST /api/open` öffnet den gespeicherten Scan eines Ziels ohne neuen Scan, `POST /api/forget` entfernt ein nicht angeschlossenes Laufwerk samt seinem gespeicherten Scan (nur die eigene Datei des Programms). `GET /api/targets` meldet pro Ziel `present` und `saved` (Zeitpunkt, Dateien, Größe des letzten Scans).
+- Oberfläche: Karten zeigen „Open last scan (…)“, nicht angeschlossene Laufwerke sind grau und haben „Forget“.
+- Phase 3: 6 neue Tests (Scan pro Ziel, Liste, bekannte Laufwerke, ein Ablauf über die Schnittstelle mit einem Laufwerk, das aus der Mount-Tabelle verschwindet).
 - Phase 3 (erster Teil): `Platform` kennt Synology (`IX_HOST_ROOT`, in Compose `/host`). Die Ziele kommen aus `/proc/self/mountinfo`: Volumes (`/volumeN`), externe Laufwerke (`/volumeUSBn/usbshare…`, `/volumeSATAn/satashare…`) und die Shared Folders oberhalb der Volumes. Zu jedem Laufwerk zeigt die Liste Größe, freien Platz, Dateisystem, Quellgerät und „read-only“ (aus den Mount-Optionen oder den Super-Block-Optionen). Neue Mounts, die nicht zu diesen Namen passen (`@docker`, die zweiten Mounts der Shares unter `@appdata/ContainerManager/all_shares`, `/proc`), erscheinen nicht.
 - Phase 3: Die Laufwerksliste fragt jedes Laufwerk in einem eigenen Thread mit Zeitlimit (5 s) ab. Ein Dateisystem, dessen Treiber hängt, erscheint mit „not responding“ und hält die Seite nicht an.
 - Phase 3: Bei Synology sind Scans auf die erkannten Laufwerke beschränkt. Ein eingegebener Pfad (`path:`) wird aufgelöst (`..`, Symlinks) und muss auf einem Volume oder Laufwerk liegen, sonst gilt er als unbekanntes Ziel.
@@ -46,6 +51,6 @@ Das Projekt geht aus [DanITman/inventoryx](https://github.com/DanITman/inventory
 - `screenshots/` (Unraid-Aufnahmen des Ausgangsprojekts). Neue Screenshots kommen mit dem Synology-Stand.
 
 ### Hinweise
-- Phase 3, noch offen: bekannte Laufwerke merken (`drives.json`) und ein Scan pro Ziel in `persist.rs`. Ungeprüft: die Zeitlimit-Behandlung eines hängenden Dateisystems. Kein Test simuliert einen hängenden Treiber, und die NAS wurde damit noch nicht getestet.
+Ungeprüft: die Zeitlimit-Behandlung eines hängenden Dateisystems. Kein Test simuliert einen hängenden Treiber, und die NAS wurde damit noch nicht getestet.
 - Phase 2 ändert `src/http.rs`, `src/main.rs` und fügt `src/auth.rs` hinzu. Die Unraid-Logik in `platform.rs` und `api.rs` bleibt bis zur Phase 3 bestehen. `cargo test`: 65 Tests, alle grün (macOS, Rust 1.101).
 - Der Healthcheck in `docker-compose.yml` ruft `/api/status` mit `curl` und den Zugangsdaten auf. Ein Healthcheck als Unterbefehl des Programms ist nicht nötig.

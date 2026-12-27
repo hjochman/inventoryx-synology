@@ -92,6 +92,11 @@ input:focus-visible, .btn:focus-visible, .outline:focus-visible { outline: 2px s
   border-radius: 10px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
 .card:hover { border-color: var(--accent); }
+.card-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.card.gone { opacity: 0.6; cursor: default; }
+.card.gone:hover { border-color: var(--line); }
+.card-extra { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn.small { font-size: 12px; padding: 3px 8px; }
 .card-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-detail { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meter { height: 6px; border-radius: 3px; background: var(--panel-2); overflow: hidden; margin-top: 4px; }
